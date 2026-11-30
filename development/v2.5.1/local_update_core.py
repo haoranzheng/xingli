@@ -8,7 +8,6 @@ import re
 import shutil
 import stat
 import tempfile
-import uuid
 import zipfile
 
 PRODUCT = "xingli_local_mod_update"
@@ -76,12 +75,21 @@ def _exists(path):
     return os.path.lexists(str(path))
 
 
-def _child(parent, name):
-    """Require exact spelling; reject ambiguous case aliases on all test platforms."""
-    matches = [p for p in parent.iterdir() if p.name.casefold() == name.casefold()]
-    if matches and (len(matches) != 1 or matches[0].name != name):
+def _child(parent, name, cache):
+    """Index each directory once; reject ambiguous Windows case aliases."""
+    if parent not in cache:
+        names = {}
+        for p in parent.iterdir():
+            names.setdefault(p.name.casefold(), []).append(p.name)
+        cache[parent] = names
+    matches = cache[parent].get(name.casefold(), [])
+    if matches and (len(matches) != 1 or matches[0] != name):
         raise UpdateError("目录存在大小写冲突，请核对原始 MOD 名称：" + str(parent / name))
     return parent / name
+
+
+def _added(path, cache):
+    cache[path.parent][path.name.casefold()] = [path.name]
 
 
 def mods_directory(value):
@@ -97,7 +105,9 @@ def mods_directory(value):
 
 def _walk(root):
     _regular(root, directory=True)
-    for parent, dirs, files in os.walk(str(root), followlinks=False):
+    def onerror(error):
+        raise error
+    for parent, dirs, files in os.walk(str(root), followlinks=False, onerror=onerror):
         parent = Path(parent)
         for name in dirs:
             _regular(parent / name, directory=True)
@@ -176,9 +186,9 @@ def inspect_package(archive):
 
 def targets(root, info):
     root = mods_directory(root)
-    result = {}
+    result, cache = {}, {}
     for mod in info["groups"]:
-        target = _child(root, mod)
+        target = _child(root, mod, cache)
         exists = _exists(target)
         if exists:
             _regular(target, directory=True)
@@ -203,19 +213,21 @@ def _stream(source, dest, expected=None):
     return count, digest.hexdigest()
 
 
-def _overlay(stage, parts, source, size, digest):
+def _overlay(stage, parts, source, size, digest, cache):
     parent = stage
     for name in parts[:-1]:
-        parent = _child(parent, name)
+        parent = _child(parent, name, cache)
         if not _exists(parent):
             parent.mkdir()
+            _added(parent, cache)
         _regular(parent, directory=True)
-    output = _child(parent, parts[-1])
+    output = _child(parent, parts[-1], cache)
     if _exists(output):
         _regular(output)
     # Never mutate a hardlinked original file. Stage is a private copy.
     with output.open("wb") as target:
         _, actual = _stream(source, target, size)
+    _added(output, cache)
     if actual != digest:
         raise UpdateError("SHA256 校验失败：" + "/".join(parts))
 
@@ -246,6 +258,7 @@ def install_package(archive, root, expected_digest, expected_targets, progress=N
     keep_lock = False
     moved_old, moved_new = [], []
     journal = {}
+    result = None
     try:
         with zipfile.ZipFile(str(archive), "r") as z:
             info = _read_manifest(z)
@@ -272,9 +285,10 @@ def install_package(archive, root, expected_digest, expected_targets, progress=N
                     shutil.copytree(str(root / mod), str(staged))
                 else:
                     staged.mkdir()
+                cache = {}
                 for parts, size, digest, member in files:
                     with z.open(member, "r") as source:
-                        _overlay(staged, parts, source, size, digest)
+                        _overlay(staged, parts, source, size, digest, cache)
             if targets(root, info) != expected_targets:
                 raise UpdateError("准备期间目标目录发生变化，取消安装")
             journal["status"] = "committing"
@@ -295,8 +309,9 @@ def install_package(archive, root, expected_digest, expected_targets, progress=N
                 _journal(tx, journal)
             journal["status"] = "completed"
             _journal(tx, journal)
-            return {"version": info["version"], "mods": list(info["groups"]),
-                    "backup": str(backups), "journal": str(tx / "journal.json")}
+            result = {"version": info["version"], "mods": list(info["groups"]),
+                      "backup": str(backups), "journal": str(tx / "journal.json")}
+            return result
     except BaseException as exc:
         errors = []
         if tx is not None:
@@ -329,7 +344,11 @@ def install_package(archive, root, expected_digest, expected_targets, progress=N
         raise
     finally:
         if not keep_lock:
-            lock.rmdir()
+            try:
+                lock.rmdir()
+            except OSError as exc:
+                if result is not None:
+                    result["warning"] = "文件已部署，但安装锁清理失败；退出 MO2 后检查：%s (%s)" % (lock, exc)
 
 
 def build_package(source, output, version):

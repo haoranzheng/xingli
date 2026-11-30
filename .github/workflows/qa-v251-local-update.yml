@@ -35,6 +35,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python development/v2.5.0/test_dialog_ownership.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python development/v2.5.1/test_local_update_qt.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify new local installer using Qt5
+        run: |
+          python -m pip uninstall -y PyQt6 PyQt6-Qt6 PyQt6-sip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install "PyQt5>=5.15,<5.16"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python development/v2.5.1/test_local_update_qt.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload test installer and author tools
         uses: actions/upload-artifact@v4
         with:

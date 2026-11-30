@@ -103,6 +103,8 @@ class InstallDialog(QtWidgets.QDialog):
             self.controller.organizer.refresh(True)
         except Exception as exc:
             detail += "\n\n文件已部署，但 MO2 刷新失败，请重新启动 MO2：" + str(exc)
+        if result.get("warning"):
+            detail += "\n\n" + result["warning"]
         self.label.setText(detail)
         QtWidgets.QMessageBox.information(self, "更新包部署完成", detail)
 
