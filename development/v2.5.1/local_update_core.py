@@ -1,0 +1,381 @@
+# coding: utf-8
+"""Local, manifest-based MO2 mod updates. No MO2 API calls in worker threads."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import tempfile
+import uuid
+import zipfile
+
+PRODUCT = "xingli_local_mod_update"
+MANIFEST = "xingli-update.json"
+MAX_FILES = 100000
+MAX_BYTES = 128 * 1024**3
+MAX_MANIFEST = 32 * 1024**2
+BLOCK = 1024**2
+RESERVED = re.compile(r"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", re.I)
+SHA = re.compile(r"^[0-9a-f]{64}$")
+VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+class UpdateError(RuntimeError):
+    pass
+
+
+def _component(name):
+    if (not isinstance(name, str) or not name or len(name) > 180
+            or name in (".", "..") or name[-1] in " ."
+            or name[0] == " " or any(ord(c) < 32 or c in '<>:"/\\|?*' for c in name)
+            or RESERVED.match(name) or "~" in name):
+        raise UpdateError("不安全的 Windows 路径名称：" + str(name))
+    return name
+
+
+def _mod_name(name):
+    _component(name)
+    if name.casefold() in ("overwrite", "data", "mods") or name.casefold().endswith("_separator"):
+        raise UpdateError("不允许写入特殊 MOD：" + name)
+    return name
+
+
+def _parts(path):
+    if not isinstance(path, str) or len(path) > 1024:
+        raise UpdateError("文件相对路径无效")
+    parts = tuple(_component(x) for x in path.split("/"))
+    if parts[0].casefold() == "meta.ini":
+        raise UpdateError("更新包不得覆盖 MO2 的 meta.ini")
+    return parts
+
+
+def _register(index, parts):
+    """Reject Windows case aliases, duplicate files and file/directory collisions."""
+    for i in range(1, len(parts) + 1):
+        prefix = parts[:i]
+        key = tuple(p.casefold() for p in prefix)
+        is_file = i == len(parts)
+        previous = index.get(key)
+        if previous is not None and (previous != (prefix, is_file) or is_file):
+            raise UpdateError("重复或冲突的目标路径：" + "/".join(parts))
+        index[key] = (prefix, is_file)
+
+
+def _regular(path, directory=False):
+    st = path.lstat()
+    if (stat.S_ISLNK(st.st_mode)
+            or getattr(st, "st_file_attributes", 0) & 0x400
+            or not (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode))):
+        raise UpdateError("拒绝符号链接、重解析点或特殊文件：" + str(path))
+    return st
+
+
+def _exists(path):
+    return os.path.lexists(str(path))
+
+
+def _child(parent, name):
+    """Require exact spelling; reject ambiguous case aliases on all test platforms."""
+    matches = [p for p in parent.iterdir() if p.name.casefold() == name.casefold()]
+    if matches and (len(matches) != 1 or matches[0].name != name):
+        raise UpdateError("目录存在大小写冲突，请核对原始 MOD 名称：" + str(parent / name))
+    return parent / name
+
+
+def mods_directory(value):
+    root = Path(value)
+    if not root.is_absolute():
+        raise UpdateError("MO2 未提供有效的绝对 MOD 目录")
+    _regular(root, directory=True)
+    root = root.resolve(strict=True)
+    if root.parent == root:
+        raise UpdateError("不能将磁盘根目录作为 MOD 目录")
+    return root
+
+
+def _walk(root):
+    _regular(root, directory=True)
+    for parent, dirs, files in os.walk(str(root), followlinks=False):
+        parent = Path(parent)
+        for name in dirs:
+            _regular(parent / name, directory=True)
+        for name in files:
+            path = parent / name
+            yield path, _regular(path).st_size
+
+
+def _json_unique(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise UpdateError("清单包含重复 JSON 字段：" + key)
+        obj[key] = value
+    return obj
+
+
+def _read_manifest(z):
+    entries = {}
+    if len(z.infolist()) > MAX_FILES + 1:
+        raise UpdateError("压缩包文件数量超限")
+    for info in z.infolist():
+        mode = stat.S_IFMT(info.external_attr >> 16)
+        if (info.orig_filename != info.filename or info.is_dir() or info.flag_bits & 1
+                or mode not in (0, stat.S_IFREG)
+                or info.external_attr & 0x400
+                or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)):
+            raise UpdateError("ZIP 含不受支持的文件或加密条目")
+        if info.filename in entries:
+            raise UpdateError("ZIP 存在重复条目：" + info.filename)
+        entries[info.filename] = info
+    info = entries.get(MANIFEST)
+    if info is None or info.file_size > MAX_MANIFEST:
+        raise UpdateError("缺少有效的星黎更新清单，请勿直接选择普通 MOD 压缩包")
+    raw = z.read(info)
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_json_unique)
+    except (UnicodeError, ValueError) as exc:
+        raise UpdateError("更新清单无法解析") from exc
+    if (not isinstance(data, dict) or set(data) != {"schema", "product", "version", "files"}
+            or type(data["schema"]) is not int or data["schema"] != 1 or data["product"] != PRODUCT
+            or not isinstance(data["version"], str) or not VERSION.fullmatch(data["version"])):
+        raise UpdateError("不是受支持的星黎本地 MOD 更新包")
+    files = data["files"]
+    if not isinstance(files, list) or not 1 <= len(files) <= MAX_FILES:
+        raise UpdateError("更新文件数量无效")
+    index, grouped, expected = {}, {}, {MANIFEST}
+    total = 0
+    for item in files:
+        if not isinstance(item, dict) or set(item) != {"mod", "path", "size", "sha256"}:
+            raise UpdateError("无效的更新条目")
+        mod = _mod_name(item["mod"])
+        parts = _parts(item["path"])
+        _register(index, (mod,) + parts)
+        size, digest = item["size"], item["sha256"]
+        if type(size) is not int or not 0 <= size <= MAX_BYTES or not isinstance(digest, str) or not SHA.fullmatch(digest):
+            raise UpdateError("文件大小或 SHA256 格式无效")
+        member = "mods/" + mod + "/" + item["path"]
+        if member not in entries or entries[member].file_size != size:
+            raise UpdateError("清单和 ZIP 内容不匹配：" + member)
+        expected.add(member)
+        total += size
+        if total > MAX_BYTES:
+            raise UpdateError("更新解压总大小超限")
+        grouped.setdefault(mod, []).append((parts, size, digest, member))
+    if set(entries) != expected:
+        raise UpdateError("ZIP 含未在清单声明的文件")
+    return {"version": data["version"], "groups": grouped, "size": total,
+            "count": len(files), "digest": hashlib.sha256(raw).hexdigest()}
+
+
+def inspect_package(archive):
+    with zipfile.ZipFile(str(archive), "r") as z:
+        return _read_manifest(z)
+
+
+def targets(root, info):
+    root = mods_directory(root)
+    result = {}
+    for mod in info["groups"]:
+        target = _child(root, mod)
+        exists = _exists(target)
+        if exists:
+            _regular(target, directory=True)
+        result[mod] = exists
+    return result
+
+
+def _stream(source, dest, expected=None):
+    digest = hashlib.sha256()
+    count = 0
+    while True:
+        chunk = source.read(BLOCK)
+        if not chunk:
+            break
+        count += len(chunk)
+        if count > MAX_BYTES or (expected is not None and count > expected):
+            raise UpdateError("文件实际大小超过清单限制")
+        digest.update(chunk)
+        dest.write(chunk)
+    if expected is not None and count != expected:
+        raise UpdateError("文件实际大小与清单不符")
+    return count, digest.hexdigest()
+
+
+def _overlay(stage, parts, source, size, digest):
+    parent = stage
+    for name in parts[:-1]:
+        parent = _child(parent, name)
+        if not _exists(parent):
+            parent.mkdir()
+        _regular(parent, directory=True)
+    output = _child(parent, parts[-1])
+    if _exists(output):
+        _regular(output)
+    # Never mutate a hardlinked original file. Stage is a private copy.
+    with output.open("wb") as target:
+        _, actual = _stream(source, target, size)
+    if actual != digest:
+        raise UpdateError("SHA256 校验失败：" + "/".join(parts))
+
+
+def _journal(tx, data):
+    tmp = tx / "journal.tmp"
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(str(tmp), str(tx / "journal.json"))
+
+
+def install_package(archive, root, expected_digest, expected_targets, progress=None):
+    """Prepare every MOD before swapping any live directory; rollback on failure."""
+    progress = progress or (lambda message: None)
+    root = mods_directory(root)
+    state = root.parent / (".xingli-local-updates-" + root.name)
+    state.mkdir(exist_ok=True)
+    _regular(state, directory=True)
+    lock = state / "install.lock"
+    try:
+        lock.mkdir()
+    except FileExistsError as exc:
+        raise UpdateError("已有安装任务或上次安装意外中断；请先退出 MO2 并检查：" + str(state)) from exc
+    tx = None
+    stages = backups = None
+    keep_lock = False
+    moved_old, moved_new = [], []
+    journal = {}
+    try:
+        with zipfile.ZipFile(str(archive), "r") as z:
+            info = _read_manifest(z)
+            if info["digest"] != expected_digest or targets(root, info) != expected_targets:
+                raise UpdateError("更新包或目标目录在预览后发生变化，请重新选择")
+            needed = info["size"] + 256 * 1024**2
+            for mod, exists in expected_targets.items():
+                if exists:
+                    needed += sum(size for _, size in _walk(root / mod))
+            if shutil.disk_usage(str(state)).free < needed:
+                raise UpdateError("剩余磁盘空间不足，无法准备完整更新和备份")
+            tx = Path(tempfile.mkdtemp(prefix="update-", dir=str(state)))
+            stages, backups = tx / "stage", tx / "backup"
+            stages.mkdir()
+            backups.mkdir()
+            journal = {"version": info["version"], "mods_root": str(root),
+                       "targets": expected_targets, "status": "preparing",
+                       "moved_old": [], "moved_new": []}
+            _journal(tx, journal)
+            for mod, files in info["groups"].items():
+                progress("准备并校验：" + mod)
+                staged = stages / mod
+                if expected_targets[mod]:
+                    shutil.copytree(str(root / mod), str(staged))
+                else:
+                    staged.mkdir()
+                for parts, size, digest, member in files:
+                    with z.open(member, "r") as source:
+                        _overlay(staged, parts, source, size, digest)
+            if targets(root, info) != expected_targets:
+                raise UpdateError("准备期间目标目录发生变化，取消安装")
+            journal["status"] = "committing"
+            _journal(tx, journal)
+            for mod in info["groups"]:
+                progress("部署：" + mod)
+                target = root / mod
+                if expected_targets[mod]:
+                    os.rename(str(target), str(backups / mod))
+                    moved_old.append(mod)
+                    journal["moved_old"] = list(moved_old)
+                    _journal(tx, journal)
+                if _exists(target):
+                    raise UpdateError("部署时出现意外的目标目录：" + mod)
+                os.rename(str(stages / mod), str(target))
+                moved_new.append(mod)
+                journal["moved_new"] = list(moved_new)
+                _journal(tx, journal)
+            journal["status"] = "completed"
+            _journal(tx, journal)
+            return {"version": info["version"], "mods": list(info["groups"]),
+                    "backup": str(backups), "journal": str(tx / "journal.json")}
+    except BaseException as exc:
+        errors = []
+        if tx is not None:
+            # Reverse the entire transaction; preserve originals if restoration fails.
+            for mod in reversed(moved_new):
+                try:
+                    os.rename(str(root / mod), str(stages / mod))
+                except OSError as err:
+                    errors.append(str(err))
+            for mod in reversed(moved_old):
+                try:
+                    if _exists(root / mod):
+                        raise UpdateError("恢复目标已存在：" + mod)
+                    os.rename(str(backups / mod), str(root / mod))
+                except (OSError, UpdateError) as err:
+                    errors.append(str(err))
+            journal["status"] = "recovery_required" if errors else "rolled_back"
+            journal["error"] = str(exc)
+            journal["rollback_errors"] = errors
+            try:
+                _journal(tx, journal)
+            except OSError as err:
+                errors.append(str(err))
+            if errors:
+                keep_lock = True
+                raise UpdateError("安装失败且需要人工恢复。请退出 MO2，保留目录：%s\n%s" %
+                                  (tx, "\n".join(errors))) from exc
+            if stages is not None and stages.exists():
+                shutil.rmtree(str(stages), ignore_errors=True)
+        raise
+    finally:
+        if not keep_lock:
+            lock.rmdir()
+
+
+def build_package(source, output, version):
+    """Author packs final installed MOD files from a directory of MOD folders."""
+    if not isinstance(version, str) or not VERSION.fullmatch(version):
+        raise UpdateError("版本号只允许字母、数字、点、下划线和连字符")
+    source = Path(source).resolve(strict=True)
+    _regular(source, directory=True)
+    output = Path(output).absolute()
+    if output.suffix.lower() != ".zip":
+        raise UpdateError("输出文件必须为 ZIP")
+    if source in output.resolve().parents or _exists(output):
+        raise UpdateError("输出 ZIP 必须位于源目录之外且尚不存在")
+    if not output.parent.is_dir():
+        raise UpdateError("输出目录不存在")
+    index, files, total = {}, [], 0
+    fd, temporary = tempfile.mkstemp(prefix=".xingli-pack-", suffix=".zip", dir=str(output.parent))
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as z:
+            for mod_dir in sorted(source.iterdir(), key=lambda p: p.name.casefold()):
+                _regular(mod_dir, directory=True)
+                mod = _mod_name(mod_dir.name)
+                before = len(files)
+                for path, size in sorted(_walk(mod_dir), key=lambda pair: str(pair[0]).casefold()):
+                    parts = path.relative_to(mod_dir).parts
+                    if len(parts) == 1 and parts[0].casefold() == "meta.ini":
+                        continue
+                    relative = "/".join(parts)
+                    parts = _parts(relative)
+                    _register(index, (mod,) + parts)
+                    total += size
+                    if len(files) >= MAX_FILES or total > MAX_BYTES:
+                        raise UpdateError("更新包超出容量限制")
+                    with path.open("rb") as f, z.open("mods/" + mod + "/" + relative, "w", force_zip64=True) as dest:
+                        actual, digest = _stream(f, dest, size)
+                    files.append({"mod": mod, "path": relative, "size": actual, "sha256": digest})
+                if len(files) == before:
+                    raise UpdateError("MOD 文件夹为空：" + mod)
+            data = {"schema": 1, "product": PRODUCT, "version": version, "files": files}
+            z.writestr(MANIFEST, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
+        inspect_package(temporary)
+        if _exists(output):
+            raise UpdateError("输出文件已存在")
+        os.rename(temporary, str(output))
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return output

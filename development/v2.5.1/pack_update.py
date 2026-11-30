@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+# coding: utf-8
+"""Author-side packer; requires Python 3.8+, no dependencies."""
+import argparse
+from pathlib import Path
+import hashlib
+from local_update_core import build_package
+
+def main():
+    parser = argparse.ArgumentParser(description="制作星黎本地 MOD 更新包")
+    parser.add_argument("source", type=Path, help="仅包含各目标 MOD 文件夹的源目录")
+    parser.add_argument("output", type=Path, help="新建 ZIP 输出路径")
+    parser.add_argument("--version", required=True)
+    args = parser.parse_args()
+    path = build_package(args.source, args.output, args.version)
+    h = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            h.update(block)
+    print("PACKAGE:", path)
+    print("SHA256:", h.hexdigest())
+
+if __name__ == "__main__":
+    main()

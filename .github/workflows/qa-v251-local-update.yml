@@ -1,0 +1,48 @@
+name: Xingli v2.5.1 local update package QA
+on:
+  push:
+    branches: [feature/local-update-pack-v251]
+    paths:
+      - 'development/v2.5.1/**'
+      - '.github/workflows/qa-v251-local-update.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'development/v2.5.1/**'
+      - '.github/workflows/qa-v251-local-update.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Test local ZIP deployment and rollback
+        run: python development/v2.5.1/test_local_update.py
+      - name: Build pinned QA ZIP and verify exact delta
+        run: python development/v2.5.1/build_release.py
+      - name: Verify existing Qt window ownership
+        run: |
+          python -m pip install "PyQt6>=6.7,<6.11"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python development/v2.5.0/test_dialog_ownership.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload test installer and author tools
+        uses: actions/upload-artifact@v4
+        with:
+          name: xingli-v251-local-update-QA
+          path: |
+            qa-build/*.zip
+            qa-build/*.sha256
+            development/v2.5.1/pack_update.py
+            development/v2.5.1/local_update_core.py
+            development/v2.5.1/README.md
+          if-no-files-found: error
