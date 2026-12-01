@@ -27,6 +27,16 @@ jobs:
           python-version: '3.11'
       - name: Test local ZIP deployment and rollback
         run: python development/v2.5.1/test_local_update.py
+      - name: Test combined MOD and profile transaction
+        run: python development/v2.5.1/test_local_order.py
+      - name: Build detached Windows installer
+        run: |
+          python -m pip install "pyinstaller==6.11.1"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m PyInstaller --noconfirm --clean --onefile --console --name xingli_offline_update --distpath qa-build/offline --workpath qa-build/pyinstaller-work --specpath qa-build development/v2.5.1/offline_update.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\qa-build\offline\xingli_offline_update.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build pinned QA ZIP and verify exact delta
         run: python development/v2.5.1/build_release.py
       - name: Verify existing Qt window ownership
@@ -54,5 +64,6 @@ jobs:
             qa-build/*.sha256
             development/v2.5.1/pack_update.py
             development/v2.5.1/local_update_core.py
+            development/v2.5.1/local_update_order.py
             development/v2.5.1/README.md
           if-no-files-found: error

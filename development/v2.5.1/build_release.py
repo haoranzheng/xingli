@@ -44,10 +44,14 @@ def main():
         source = once(source, old, new)
     files[key] = source.encode("utf-8")
     files[PREFIX + "version.ini"] = b"[Version]\nlocal = 2.5.1\n"
-    for name in ("local_update_core.py", "local_update_ui.py"):
+    for name in ("local_update_core.py", "local_update_ui.py", "local_update_order.py", "local_update_launcher.py"):
         files[PREFIX + name] = (HERE / name).read_bytes()
+    helper = ROOT / "qa-build/offline/xingli_offline_update.exe"
+    if not helper.is_file():
+        raise RuntimeError("Missing built Windows offline installer")
+    files[PREFIX + helper.name] = helper.read_bytes()
     files[PREFIX + "CHANGELOG_v2.5.1.md"] = (
-        "# v2.5.1 测试版\n\n新增本地星黎更新包安装。保留历史 MOD、档案、排序与公告机制。\n"
+        "# v2.5.1 测试版\n\n新增本地更新包与退出 MO2 后的 MOD + 原生四文件排序事务。\n"
     ).encode("utf-8")
     for name, content in files.items():
         if name.endswith(".py"):
@@ -62,8 +66,9 @@ def main():
         b = {i.filename: new.read(i) for i in new.infolist() if not i.is_dir()}
         assert not (set(a) - set(b))
         assert {k for k in a if a[k] != b[k]} == {key, PREFIX + "version.ini"}
-        assert set(b) - set(a) == {PREFIX + "local_update_core.py", PREFIX + "local_update_ui.py",
-                                   PREFIX + "CHANGELOG_v2.5.1.md"}
+        assert set(b) - set(a) == {PREFIX + name for name in (
+            "local_update_core.py", "local_update_ui.py", "local_update_order.py",
+            "local_update_launcher.py", "xingli_offline_update.exe", "CHANGELOG_v2.5.1.md")}
     digest = hashlib.sha256(OUT.read_bytes()).hexdigest()
     OUT.with_suffix(".zip.sha256").write_text(digest + "  " + OUT.name + "\n", encoding="ascii")
     print("QA_BUILD", OUT, OUT.stat().st_size, digest)

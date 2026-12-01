@@ -1,0 +1,131 @@
+# coding: utf-8
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+import local_update_core as core
+import local_update_order as order
+from offline_update import perform
+
+
+class CombinedTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        home = Path(temp.name)
+        self.root = home / "mods"
+        self.profile = home / "profiles" / "User"
+        self.author = home / "author-profile"
+        self.data = home / "Data"
+        self.source = home / "payload"
+        for folder in (self.root / "A", self.profile, self.author, self.data, self.source / "A", self.source / "B"):
+            folder.mkdir(parents=True)
+        (self.root / "A" / "file.txt").write_bytes(b"old")
+        (self.root / "A" / "A.esp").write_bytes(b"old")
+        (self.source / "A" / "file.txt").write_bytes(b"new")
+        (self.source / "B" / "B.esp").write_bytes(b"new plugin")
+        (self.data / "Skyrim.esm").write_bytes(b"base")
+        (self.data / "Dawnguard.esm").write_bytes(b"base")
+        self.old = {"modlist.txt": b"+A\r\n*DLC: Dawnguard\r\n", "plugins.txt": b"*A.esp\r\n",
+                    "loadorder.txt": b"Skyrim.esm\r\nDawnguard.esm\r\nA.esp\r\n", "lockedorder.txt": b""}
+        self.new = {"modlist.txt": b"+B\r\n+A\r\n*DLC: Dawnguard\r\n", "plugins.txt": b"*A.esp\r\n*B.esp\r\n",
+                    "loadorder.txt": b"Skyrim.esm\r\nDawnguard.esm\r\nA.esp\r\nB.esp\r\n", "lockedorder.txt": b"B.esp|3\r\n"}
+        for name, blob in self.old.items():
+            (self.profile / name).write_bytes(blob)
+        for name, blob in self.new.items():
+            (self.author / name).write_bytes(blob)
+        (self.profile / "Skyrim.ini").write_bytes(b"keep")
+        self.archive = home / "update.zip"
+
+    def package(self):
+        core.build_package(self.source, self.archive, "test", profile=self.author)
+        info = core.inspect_package(self.archive)
+        return {"archive": str(self.archive), "mods": str(self.root),
+                "digest": info["digest"], "targets": core.targets(self.root, info),
+                "profile": str(self.profile), "data_dirs": [str(self.data)]}
+
+    def verify_originals(self):
+        self.assertEqual((self.root / "A" / "file.txt").read_bytes(), b"old")
+        self.assertFalse((self.root / "B").exists())
+        self.assertEqual(core.read_order_files(self.profile), self.old)
+
+    def test_combined_commit(self):
+        job = self.package()
+        result = perform(job, guard=lambda: None)
+        self.assertEqual((self.root / "A" / "file.txt").read_bytes(), b"new")
+        self.assertTrue((self.root / "B" / "B.esp").is_file())
+        self.assertEqual(core.read_order_files(self.profile), self.new)
+        self.assertEqual(core.read_order_files(Path(result["profile_backup"])), self.old)
+        self.assertEqual((self.profile / "Skyrim.ini").read_bytes(), b"keep")
+        self.assertEqual((Path(result["backup"]) / "A" / "file.txt").read_bytes(), b"old")
+
+    def test_failed_order_write_rolls_back_mods_and_order(self):
+        job = self.package()
+        real = order.atomic_write
+        def fail_once(path, blob):
+            if path == self.profile / "plugins.txt" and blob == self.new["plugins.txt"]:
+                raise OSError("simulated profile write failure")
+            return real(path, blob)
+        with patch.object(core.order, "atomic_write", side_effect=fail_once):
+            with self.assertRaises(OSError):
+                perform(job, guard=lambda: None)
+        self.verify_originals()
+
+    def test_missing_plugin_fails_before_commit(self):
+        (self.source / "B" / "B.esp").rename(self.source / "B" / "missing.esp")
+        job = self.package()
+        with self.assertRaisesRegex(ValueError, "缺失的插件"):
+            perform(job, guard=lambda: None)
+        self.verify_originals()
+
+    def test_extra_local_mod_is_not_silently_disabled(self):
+        job = self.package()
+        (self.root / "LocalOnly").mkdir()
+        (self.profile / "modlist.txt").write_bytes(b"+LocalOnly\r\n+A\r\n*DLC: Dawnguard\r\n")
+        with self.assertRaisesRegex(ValueError, "未包含当前档案 MOD"):
+            perform(job, guard=lambda: None)
+        self.assertFalse((self.root / "B").exists())
+
+    def test_guard_blocks_live_mo2(self):
+        job = self.package()
+        def denied():
+            raise RuntimeError("MO2 running")
+        with self.assertRaisesRegex(RuntimeError, "MO2 running"):
+            perform(job, guard=denied)
+        self.verify_originals()
+
+    def test_sorted_package_rejected_in_live_mode(self):
+        job = self.package()
+        with self.assertRaises(core.UpdateError):
+            core.install_package(job["archive"], job["mods"], job["digest"], job["targets"])
+        self.verify_originals()
+
+    def test_tampered_order_rejected(self):
+        self.package()
+        with zipfile.ZipFile(self.archive) as z:
+            entries = {i.filename: z.read(i) for i in z.infolist()}
+        entries["order/modlist.txt"] = self.new["modlist.txt"].replace(b"+B", b"-B")
+        with zipfile.ZipFile(self.archive, "w") as z:
+            for name, blob in entries.items():
+                z.writestr(name, blob)
+        with self.assertRaises(core.UpdateError):
+            core.inspect_package(self.archive)
+        self.verify_originals()
+
+    def test_author_missing_new_mod_rejected(self):
+        (self.author / "modlist.txt").write_bytes(self.old["modlist.txt"])
+        with self.assertRaisesRegex(ValueError, "未列入作者排序"):
+            self.package()
+
+    def test_absent_original_locked_file_backed_up_as_absent(self):
+        job = self.package()
+        (self.profile / "lockedorder.txt").unlink()
+        result = perform(job, guard=lambda: None)
+        self.assertEqual((self.profile / "lockedorder.txt").read_bytes(), self.new["lockedorder.txt"])
+        self.assertFalse((Path(result["profile_backup"]) / "lockedorder.txt").exists())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

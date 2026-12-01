@@ -11,8 +11,9 @@ def main():
     parser.add_argument("source", type=Path, help="仅包含各目标 MOD 文件夹的源目录")
     parser.add_argument("output", type=Path, help="新建 ZIP 输出路径")
     parser.add_argument("--version", required=True)
+    parser.add_argument("--profile", type=Path, help="已验收的作者 MO2 Profile，包含四个原生 TXT")
     args = parser.parse_args()
-    path = build_package(args.source, args.output, args.version)
+    path = build_package(args.source, args.output, args.version, profile=args.profile)
     h = hashlib.sha256()
     with path.open("rb") as handle:
         for block in iter(lambda: handle.read(1024 * 1024), b""):

@@ -9,6 +9,10 @@ import shutil
 import stat
 import tempfile
 import zipfile
+try:
+    from . import local_update_order as order
+except ImportError:
+    import local_update_order as order
 
 PRODUCT = "xingli_local_mod_update"
 MANIFEST = "xingli-update.json"
@@ -127,7 +131,7 @@ def _json_unique(pairs):
 
 def _read_manifest(z):
     entries = {}
-    if len(z.infolist()) > MAX_FILES + 1:
+    if len(z.infolist()) > MAX_FILES + 1 + len(order.NAMES):
         raise UpdateError("压缩包文件数量超限")
     for info in z.infolist():
         mode = stat.S_IFMT(info.external_attr >> 16)
@@ -147,12 +151,15 @@ def _read_manifest(z):
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=_json_unique)
     except (UnicodeError, ValueError) as exc:
         raise UpdateError("更新清单无法解析") from exc
-    if (not isinstance(data, dict) or set(data) != {"schema", "product", "version", "files"}
-            or type(data["schema"]) is not int or data["schema"] != 1 or data["product"] != PRODUCT
+    if (not isinstance(data, dict) or type(data.get("schema")) is not int
+            or data["schema"] not in (1, 2)
+            or set(data) != ({"schema", "product", "version", "files"} |
+                             ({"order"} if data["schema"] == 2 else set()))
+            or data["product"] != PRODUCT
             or not isinstance(data["version"], str) or not VERSION.fullmatch(data["version"])):
         raise UpdateError("不是受支持的星黎本地 MOD 更新包")
     files = data["files"]
-    if not isinstance(files, list) or not 1 <= len(files) <= MAX_FILES:
+    if not isinstance(files, list) or not (0 if data["schema"] == 2 else 1) <= len(files) <= MAX_FILES:
         raise UpdateError("更新文件数量无效")
     index, grouped, expected = {}, {}, {MANIFEST}
     total = 0
@@ -173,10 +180,30 @@ def _read_manifest(z):
         if total > MAX_BYTES:
             raise UpdateError("更新解压总大小超限")
         grouped.setdefault(mod, []).append((parts, size, digest, member))
-    if set(entries) != expected:
-        raise UpdateError("ZIP 含未在清单声明的文件")
+    ordering = {}
+    if data["schema"] == 2:
+        descriptors = data["order"]
+        if not isinstance(descriptors, dict) or set(descriptors) != set(order.NAMES):
+            raise UpdateError("排序清单必须包含四个原生文件")
+        for name in order.NAMES:
+            desc = descriptors[name]
+            member = "order/" + name
+            if (not isinstance(desc, dict) or set(desc) != {"size", "sha256"}
+                    or type(desc["size"]) is not int or not 0 <= desc["size"] <= order.LIMIT
+                    or not isinstance(desc["sha256"], str) or not SHA.fullmatch(desc["sha256"])
+                    or member not in entries or entries[member].file_size != desc["size"]):
+                raise UpdateError("排序描述无效：" + name)
+            blob = z.read(member)
+            if hashlib.sha256(blob).hexdigest() != desc["sha256"]:
+                raise UpdateError("排序 SHA256 不匹配：" + name)
+            ordering[name] = blob
+            total += len(blob)
+            expected.add(member)
+        order.validate_payload(ordering, grouped)
+    if total > MAX_BYTES or set(entries) != expected:
+        raise UpdateError("ZIP 超限或含未声明文件")
     return {"version": data["version"], "groups": grouped, "size": total,
-            "count": len(files), "digest": hashlib.sha256(raw).hexdigest()}
+            "count": len(files), "digest": hashlib.sha256(raw).hexdigest(), "order": ordering}
 
 
 def inspect_package(archive):
@@ -241,10 +268,58 @@ def _journal(tx, data):
     os.replace(str(tmp), str(tx / "journal.json"))
 
 
-def install_package(archive, root, expected_digest, expected_targets, progress=None):
+def profile_directory(value, root):
+    profile = mods_directory(value)
+    if profile == root or root in profile.parents or profile in root.parents:
+        raise UpdateError("当前 Profile 路径不合法")
+    return profile
+
+
+def read_order_files(profile, allow_missing_lock=False):
+    result = {}
+    for name in order.NAMES:
+        path = profile / name
+        if name == "lockedorder.txt" and allow_missing_lock and not _exists(path):
+            result[name] = None
+            continue
+        if _regular(path).st_size > order.LIMIT:
+            raise UpdateError("排序文件过大：" + name)
+        result[name] = path.read_bytes()
+    return result
+
+
+def check_order_targets(root, profile, info):
+    current = read_order_files(profile, allow_missing_lock=True)
+    dirs = [p.name for p in root.iterdir() if p.is_dir()]
+    order.validate_targets(info["order"], current, dirs, info["groups"])
+    return current
+
+
+def _effective_plugins(root, staged, ordering, groups, data_dirs):
+    mods, _, _ = order.validate(ordering)
+    locations = list(data_dirs)
+    for _, (name, state) in mods.items():
+        if state == "+":
+            locations.append(staged / name if name in groups else root / name)
+    found = set()
+    for folder in locations:
+        folder = Path(folder)
+        _regular(folder, directory=True)
+        for path in folder.iterdir():
+            if path.suffix.casefold() in (".esm", ".esp", ".esl") and path.is_file():
+                _regular(path)
+                found.add(path.name)
+    return found
+
+
+def install_package(archive, root, expected_digest, expected_targets, progress=None,
+                    profile=None, data_dirs=(), guard=None):
     """Prepare every MOD before swapping any live directory; rollback on failure."""
     progress = progress or (lambda message: None)
+    guard = guard or (lambda: None)
+    guard()
     root = mods_directory(root)
+    profile = profile_directory(profile, root) if profile is not None else None
     state = root.parent / (".xingli-local-updates-" + root.name)
     state.mkdir(exist_ok=True)
     _regular(state, directory=True)
@@ -259,11 +334,18 @@ def install_package(archive, root, expected_digest, expected_targets, progress=N
     moved_old, moved_new = [], []
     journal = {}
     result = None
+    original_order, written_order = {}, []
     try:
         with zipfile.ZipFile(str(archive), "r") as z:
             info = _read_manifest(z)
             if info["digest"] != expected_digest or targets(root, info) != expected_targets:
                 raise UpdateError("更新包或目标目录在预览后发生变化，请重新选择")
+            if bool(info["order"]) != (profile is not None):
+                raise UpdateError("带排序的更新必须在 MO2 退出后部署")
+            if profile is not None:
+                if not data_dirs:
+                    raise UpdateError("缺少游戏 Data 目录，无法验证插件排序")
+                original_order = check_order_targets(root, profile, info)
             needed = info["size"] + 256 * 1024**2
             for mod, exists in expected_targets.items():
                 if exists:
@@ -277,6 +359,15 @@ def install_package(archive, root, expected_digest, expected_targets, progress=N
             journal = {"version": info["version"], "mods_root": str(root),
                        "targets": expected_targets, "status": "preparing",
                        "moved_old": [], "moved_new": []}
+            if profile is not None:
+                journal["profile"] = str(profile)
+                journal["original_order_missing"] = [name for name, blob in original_order.items() if blob is None]
+                old_order = tx / "profile-backup"
+                old_order.mkdir()
+                for name, blob in original_order.items():
+                    if blob is not None:
+                        order.atomic_write(old_order / name, blob)
+                journal["written_order"] = []
             _journal(tx, journal)
             for mod, files in info["groups"].items():
                 progress("准备并校验：" + mod)
@@ -291,9 +382,17 @@ def install_package(archive, root, expected_digest, expected_targets, progress=N
                         _overlay(staged, parts, source, size, digest, cache)
             if targets(root, info) != expected_targets:
                 raise UpdateError("准备期间目标目录发生变化，取消安装")
+            if profile is not None:
+                if check_order_targets(root, profile, info) != original_order:
+                    raise UpdateError("准备期间 Profile 已变化，取消安装")
+                known = _effective_plugins(root, stages, info["order"], info["groups"], data_dirs)
+                dirs = [p.name for p in root.iterdir() if p.is_dir()]
+                order.validate_targets(info["order"], original_order, dirs, info["groups"], known)
+            guard()
             journal["status"] = "committing"
             _journal(tx, journal)
             for mod in info["groups"]:
+                guard()
                 progress("部署：" + mod)
                 target = root / mod
                 if expected_targets[mod]:
@@ -307,15 +406,44 @@ def install_package(archive, root, expected_digest, expected_targets, progress=N
                 moved_new.append(mod)
                 journal["moved_new"] = list(moved_new)
                 _journal(tx, journal)
+            if profile is not None:
+                progress("应用当前 Profile 的 MOD 与插件排序")
+                for name in order.NAMES:
+                    guard()
+                    order.atomic_write(profile / name, info["order"][name])
+                    written_order.append(name)
+                    journal["written_order"] = list(written_order)
+                    _journal(tx, journal)
+                if read_order_files(profile) != info["order"]:
+                    raise UpdateError("排序文件写入后校验失败")
             journal["status"] = "completed"
             _journal(tx, journal)
             result = {"version": info["version"], "mods": list(info["groups"]),
-                      "backup": str(backups), "journal": str(tx / "journal.json")}
+                      "backup": str(backups), "journal": str(tx / "journal.json"),
+                      "profile_backup": str(tx / "profile-backup") if profile is not None else None}
             return result
     except BaseException as exc:
         errors = []
         if tx is not None:
-            # Reverse the entire transaction; preserve originals if restoration fails.
+            # Never perform recovery into a running MO2 instance.
+            if profile is not None and (written_order or moved_new or moved_old):
+                try:
+                    guard()
+                except Exception as err:
+                    keep_lock = True
+                    journal["status"] = "recovery_required"
+                    journal["error"] = str(exc)
+                    journal["rollback_errors"] = [str(err)]
+                    _journal(tx, journal)
+                    raise UpdateError("MO2 已重新启动，停止写入；退出后检查事务备份：" + str(tx)) from exc
+            for name in reversed(written_order):
+                try:
+                    if original_order[name] is None:
+                        (profile / name).unlink()
+                    else:
+                        order.atomic_write(profile / name, original_order[name])
+                except Exception as err:
+                    errors.append(str(err))
             for mod in reversed(moved_new):
                 try:
                     os.rename(str(root / mod), str(stages / mod))
@@ -351,7 +479,7 @@ def install_package(archive, root, expected_digest, expected_targets, progress=N
                     result["warning"] = "文件已部署，但安装锁清理失败；退出 MO2 后检查：%s (%s)" % (lock, exc)
 
 
-def build_package(source, output, version):
+def build_package(source, output, version, profile=None):
     """Author packs final installed MOD files from a directory of MOD folders."""
     if not isinstance(version, str) or not VERSION.fullmatch(version):
         raise UpdateError("版本号只允许字母、数字、点、下划线和连字符")
@@ -389,6 +517,15 @@ def build_package(source, output, version):
                 if len(files) == before:
                     raise UpdateError("MOD 文件夹为空：" + mod)
             data = {"schema": 1, "product": PRODUCT, "version": version, "files": files}
+            if profile is not None:
+                profile = mods_directory(Path(profile).absolute())
+                ordering = read_order_files(profile)
+                order.validate(ordering)
+                data["schema"] = 2
+                data["order"] = {}
+                for name, blob in ordering.items():
+                    z.writestr("order/" + name, blob)
+                    data["order"][name] = {"size": len(blob), "sha256": hashlib.sha256(blob).hexdigest()}
             z.writestr(MANIFEST, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
         inspect_package(temporary)
         if _exists(output):

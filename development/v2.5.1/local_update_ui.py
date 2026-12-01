@@ -8,6 +8,7 @@ except ImportError:
 
 from . import local_update_core as core
 from . import dialog_ownership
+from . import local_update_launcher
 
 
 def _exec(dialog):
@@ -121,17 +122,41 @@ def show_installer(controller):
         info = core.inspect_package(archive)
         changes = core.targets(root, info)
         _check_mo2(controller.organizer, root, changes)
+        profile, data_dirs = None, []
+        if info["order"]:
+            profile = core.profile_directory(str(controller.organizer.profilePath()), root)
+            core.check_order_targets(root, profile, info)
+            raw = controller.organizer.managedGame().dataDirectory()
+            game_data = raw.absolutePath() if callable(getattr(raw, "absolutePath", None)) else str(raw)
+            data_dirs = [Path(str(game_data)).resolve(strict=True)]
+            overwrite = Path(str(controller.organizer.overwritePath()))
+            if overwrite.is_dir():
+                data_dirs.append(overwrite.resolve(strict=True))
         preview = QtWidgets.QMessageBox(parent)
         preview.setWindowTitle("确认本地更新")
         preview.setText("版本：%s\n目标：%s\nMOD：%d 个，文件：%d 个，解压大小：%.2f MiB" %
                         (info["version"], root, len(changes), info["count"], info["size"] / 1024**2))
-        preview.setInformativeText("现有 MOD 仅覆盖包内文件并保留完整旧版备份；新增 MOD 不自动启用。\n"
-                                  "请确认来源可信，游戏及其他安装器均已关闭。不会修改游戏根目录、存档或排序。")
+        if profile is not None:
+            preview.setInformativeText(
+                "更新同时部署 MOD 与四个排序文件，按作者排序设置启用状态。\n"
+                "请确认游戏及其他安装器已关闭，正常退出所有 MO2 实例。\n"
+                "完成后请重新打开同一实例及当前 Profile：" + str(profile))
+        else:
+            preview.setInformativeText("现有 MOD 仅覆盖包内文件并保留完整旧版备份；新增 MOD 不自动启用。\n"
+                                      "请确认来源可信，游戏及其他安装器均已关闭。不会修改游戏根目录、存档或排序。")
         preview.setDetailedText("\n".join(("更新  " if exists else "新增  ") + name
                                            for name, exists in changes.items()))
         preview.setStandardButtons(_standard("Ok") | _standard("Cancel"))
         preview.setDefaultButton(_standard("Cancel"))
         if _exec(preview) != _standard("Ok"):
+            return
+        if profile is not None:
+            job = local_update_launcher.launch(controller.organizer, archive, root, profile,
+                                               info, changes, data_dirs)
+            QtWidgets.QMessageBox.information(
+                parent, "请正常退出 MO2",
+                "离线安装器已就绪，请关闭小助手并正常退出 MO2。\n"
+                "安装结束前不要重启 MO2；完成后会弹出结果。\n日志目录：" + str(job))
             return
         dialog = InstallDialog(controller, archive, root, info, changes)
         dialog.start()
