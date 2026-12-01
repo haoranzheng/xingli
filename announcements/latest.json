@@ -61,6 +61,26 @@
           "code": ""
         }
       ]
+    },
+    {
+      "id": "xingli-shader-update-20261201",
+      "revision": 1,
+      "category": "shader",
+      "published_at": "2026-12-01",
+      "title": "星黎着色器 12.01 更新：性能优化与统一水效果",
+      "message": "着色器更新，优化了帧数并提升了稳定性，增加实验性功能，更新了统一水效果，现在远处水面与近处完全一致了，修复了一些 PBR 材质导致着色器闪退的 Bug。如果还有问题，请在 LOD 菜单中关闭树 LOD4。\n\n夸克链接：https://pan.quark.cn/s/40639b38ba18\n百度链接：https://pan.baidu.com/s/1-2WXJcgYR4uF2fTU3RgOCQ?pwd=4qy6\n提取码：4qy6",
+      "links": [
+        {
+          "name": "夸克网盘",
+          "url": "https://pan.quark.cn/s/40639b38ba18",
+          "code": ""
+        },
+        {
+          "name": "百度网盘",
+          "url": "https://pan.baidu.com/s/1-2WXJcgYR4uF2fTU3RgOCQ?pwd=4qy6",
+          "code": "4qy6"
+        }
+      ]
     }
   ]
 }
