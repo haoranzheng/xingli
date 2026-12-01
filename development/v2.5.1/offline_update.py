@@ -70,6 +70,10 @@ def perform(job, guard=no_mo2):
 
 
 def main():
+    # Frozen Windows executables may inherit a legacy console/pipe encoding.
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description="星黎 MO2 离线更新组件")
     parser.add_argument("--job", type=Path, required=True)
     args = parser.parse_args()
