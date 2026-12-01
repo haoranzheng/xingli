@@ -72,12 +72,14 @@ class QtInstallTests(unittest.TestCase):
         real_exec = self.ui._exec
         previews, successes = [], []
         def execute(dialog):
-            if isinstance(dialog, QtWidgets.QMessageBox):
+            if isinstance(dialog, self.ui.SelectionDialog):
                 self.assertIs(dialog.parentWidget(), self.main)
-                self.assertIn("更新  Old", dialog.detailedText())
-                self.assertIn("新增  New", dialog.detailedText())
+                self.assertEqual(set(dialog.selected()), {"Old", "New"})
+                self.assertFalse(dialog.apply_order.isChecked())
+                self.assertIn("更新  Old", dialog.items["Old"].text())
+                self.assertIn("新增  New", dialog.items["New"].text())
                 previews.append(True)
-                return self.ui._standard("Ok")
+                return self.ui._dialog_code("Accepted")
             self.assertIs(dialog.parentWidget(), self.main)
             self.assertTrue(dialog.isModal())
             return real_exec(dialog)
@@ -101,7 +103,7 @@ class QtInstallTests(unittest.TestCase):
 
     def test_cancel_before_writes(self):
         with mock.patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(self.archive), "")), \
-                mock.patch.object(self.ui, "_exec", return_value=self.ui._standard("Cancel")):
+                mock.patch.object(self.ui, "_exec", return_value=self.ui._dialog_code("Rejected")):
             self.ui.show_installer(self.controller)
         self.assertEqual((self.mods / "Old" / "file.txt").read_bytes(), b"old")
         self.assertFalse((self.mods / "New").exists())
@@ -127,8 +129,13 @@ class QtInstallTests(unittest.TestCase):
         self.organizer.profilePath = lambda: str(profile)
         self.organizer.managedGame = lambda: types.SimpleNamespace(dataDirectory=lambda: str(game_data))
         self.organizer.overwritePath = lambda: str(home / "overwrite")
+        def choose(dialog):
+            self.assertIsInstance(dialog, self.ui.SelectionDialog)
+            self.assertFalse(dialog.apply_order.isChecked())
+            dialog.apply_order.setChecked(True)
+            return self.ui._dialog_code("Accepted")
         with mock.patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(archive), "")), \
-                mock.patch.object(self.ui, "_exec", return_value=self.ui._standard("Ok")), \
+                mock.patch.object(self.ui, "_exec", side_effect=choose), \
                 mock.patch.object(self.ui.local_update_launcher, "launch", return_value=home / "job") as launch, \
                 mock.patch.object(QtWidgets.QMessageBox, "information"), \
                 mock.patch.object(QtWidgets.QMessageBox, "critical") as critical:
@@ -142,6 +149,27 @@ class QtInstallTests(unittest.TestCase):
         self.assertFalse((self.mods / "New").exists())
         self.assertEqual((profile / "modlist.txt").read_bytes(), old["modlist.txt"])
         self.refresh.assert_not_called()
+
+    def test_selection_only_updates_checked_mod(self):
+        real_exec = self.ui._exec
+        def choose(dialog):
+            if isinstance(dialog, self.ui.SelectionDialog):
+                dialog.set_all(False)
+                self.assertFalse(dialog.install_button.isEnabled())
+                dialog.items["Old"].setCheckState(self.ui._qt_enum("CheckState", "Checked"))
+                self.assertEqual(dialog.selected(), ["Old"])
+                self.assertTrue(dialog.install_button.isEnabled())
+                return self.ui._dialog_code("Accepted")
+            return real_exec(dialog)
+        with mock.patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(self.archive), "")), \
+                mock.patch.object(self.ui, "_exec", side_effect=choose), \
+                mock.patch.object(QtWidgets.QMessageBox, "information", side_effect=lambda d, *_: d.accept()), \
+                mock.patch.object(QtWidgets.QMessageBox, "critical") as critical:
+            self.ui.show_installer(self.controller)
+        critical.assert_not_called()
+        self.assertEqual((self.mods / "Old" / "file.txt").read_bytes(), b"updated")
+        self.assertFalse((self.mods / "New").exists())
+        self.refresh.assert_called_once_with(True)
 
     def test_special_mod_rejected(self):
         special = types.SimpleNamespace(isSeparator=lambda: True, absolutePath=lambda: str(self.mods / "Old"))

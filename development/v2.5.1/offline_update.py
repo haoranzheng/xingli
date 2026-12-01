@@ -66,7 +66,8 @@ def no_mo2():
 def perform(job, guard=no_mo2):
     return core.install_package(job["archive"], job["mods"], job["digest"], job["targets"],
                                 progress=lambda msg: print(msg, flush=True),
-                                profile=job["profile"], data_dirs=job["data_dirs"], guard=guard)
+                                profile=job["profile"], data_dirs=job["data_dirs"], guard=guard,
+                                selected_mods=job.get("selected_mods"), apply_order=job.get("apply_order"))
 
 
 def main():

@@ -27,7 +27,8 @@ def launch(organizer, archive, root, profile, info, changes, data_dirs):
     folder = Path(tempfile.mkdtemp(prefix="xingli-offline-", dir=str(base)))
     job = {"pid": os.getpid(), "archive": str(Path(archive).resolve(strict=True)),
            "mods": str(root), "profile": str(profile), "digest": info["digest"],
-           "targets": changes, "data_dirs": [str(p) for p in data_dirs]}
+           "targets": changes, "data_dirs": [str(p) for p in data_dirs],
+           "selected_mods": list(changes), "apply_order": True}
     path = folder / "job.json"
     path.write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
     proc = subprocess.Popen([str(helper), "--job", str(path)], cwd=str(folder),

@@ -32,6 +32,114 @@ def _check_mo2(organizer, root, changes):
             raise core.UpdateError("MOD 名称已被 MO2 使用：" + name)
 
 
+def _qt_enum(group, name):
+    return getattr(getattr(QtCore.Qt, group, QtCore.Qt), name)
+
+
+def _dialog_code(name):
+    return getattr(getattr(QtWidgets.QDialog, "DialogCode", QtWidgets.QDialog), name)
+
+
+class SelectionDialog(QtWidgets.QDialog):
+    def __init__(self, parent, root, info, states):
+        super().__init__(parent)
+        self.setWindowTitle("选择本地更新内容")
+        self.resize(730, 560)
+        self.setModal(True)
+        self.info, self.states = info, states
+        self.items = {}
+        layout = QtWidgets.QVBoxLayout(self)
+        heading = QtWidgets.QLabel("更新包版本：%s\n目标 MOD 目录：%s" % (info["version"], root))
+        heading.setWordWrap(True)
+        layout.addWidget(heading)
+        hint = QtWidgets.QLabel("仅安装勾选的 MOD。取消勾选可保留现有版本；排序默认不更新。")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        row = QtWidgets.QHBoxLayout()
+        for title, checked in (("全选", True), ("全不选", False)):
+            button = QtWidgets.QPushButton(title)
+            button.clicked.connect(lambda _=False, value=checked: self.set_all(value))
+            row.addWidget(button)
+        self.search = QtWidgets.QLineEdit()
+        self.search.setPlaceholderText("搜索 MOD 名称")
+        row.addWidget(self.search, 1)
+        layout.addLayout(row)
+        self.list = QtWidgets.QListWidget()
+        layout.addWidget(self.list, 1)
+        for name, files in info["groups"].items():
+            state = states[name]
+            valid = type(state) is bool
+            size = sum(entry[1] for entry in files) / 1024**2
+            status = ("更新" if state else "新增") if valid else "不可安装"
+            item = QtWidgets.QListWidgetItem("%s  %s  |  %.2f MiB" % (status, name, size))
+            item.setFlags(item.flags() | _qt_enum("ItemFlag", "ItemIsUserCheckable"))
+            item.setCheckState(_qt_enum("CheckState", "Checked" if valid else "Unchecked"))
+            if not valid:
+                item.setFlags(item.flags() & ~_qt_enum("ItemFlag", "ItemIsEnabled"))
+                item.setToolTip(str(state))
+            self.items[name] = item
+            self.list.addItem(item)
+        self.apply_order = QtWidgets.QCheckBox("同时应用作者完整 MOD / 插件排序（当前 Profile）")
+        self.apply_order.setChecked(False)
+        self.apply_order.setEnabled(bool(info["order"]))
+        layout.addWidget(self.apply_order)
+        self.warning = QtWidgets.QLabel(
+            "不更新排序：保留当前 Profile，不自动启用新增 MOD。"
+            "勾选排序时，缺失 MOD/插件或额外自定义 MOD 会阻止应用，"
+            "并可返回取消排序选项。新增 MOD 的启用状态以作者排序为准。")
+        self.warning.setWordWrap(True)
+        layout.addWidget(self.warning)
+        self.summary = QtWidgets.QLabel()
+        layout.addWidget(self.summary)
+        buttons = QtWidgets.QHBoxLayout()
+        buttons.addStretch()
+        cancel = QtWidgets.QPushButton("取消")
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(cancel)
+        self.install_button = QtWidgets.QPushButton("确认安装选中内容")
+        self.install_button.clicked.connect(self.accept)
+        buttons.addWidget(self.install_button)
+        layout.addLayout(buttons)
+        self.list.itemChanged.connect(self.sync)
+        self.apply_order.toggled.connect(self.sync)
+        self.search.textChanged.connect(self.filter)
+        self.sync()
+
+    def selected(self):
+        return [name for name, item in self.items.items()
+                if type(self.states[name]) is bool
+                and item.checkState() == _qt_enum("CheckState", "Checked")]
+
+    def set_all(self, checked):
+        self.list.blockSignals(True)
+        try:
+            for name, item in self.items.items():
+                if type(self.states[name]) is bool:
+                    item.setCheckState(_qt_enum("CheckState", "Checked" if checked else "Unchecked"))
+        finally:
+            self.list.blockSignals(False)
+        self.sync()
+
+    def filter(self, text):
+        for name, item in self.items.items():
+            item.setHidden(text.casefold() not in name.casefold())
+
+    def sync(self, *_):
+        selected = self.selected()
+        size = sum(entry[1] for name in selected for entry in self.info["groups"][name])
+        ordered = self.apply_order.isChecked() and self.apply_order.isEnabled()
+        if ordered:
+            size += sum(len(blob) for blob in self.info["order"].values())
+        self.summary.setText("已选 %d / %d 个 MOD  |  %.2f MiB  |  %s" %
+                             (len(selected), len(self.items), size / 1024**2,
+                              "应用作者排序" if ordered else "保留当前排序"))
+        self.install_button.setEnabled(bool(selected or ordered))
+
+    def accept(self):
+        if self.install_button.isEnabled():
+            super().accept()
+
+
 class InstallWorker(QtCore.QThread):
     progress = QtCore.pyqtSignal(str)
 
@@ -44,7 +152,8 @@ class InstallWorker(QtCore.QThread):
     def run(self):
         try:
             self.result = core.install_package(
-                self.archive, self.root, self.info["digest"], self.changes, self.progress.emit)
+                self.archive, self.root, self.info["digest"], self.changes, self.progress.emit,
+                selected_mods=list(self.changes), apply_order=False)
         except Exception as exc:
             self.error = str(exc)
 
@@ -120,36 +229,43 @@ def show_installer(controller):
     try:
         root = core.mods_directory(str(controller.organizer.modsPath()))
         info = core.inspect_package(archive)
-        changes = core.targets(root, info)
-        _check_mo2(controller.organizer, root, changes)
-        profile, data_dirs = None, []
-        if info["order"]:
-            profile = core.profile_directory(str(controller.organizer.profilePath()), root)
-            core.check_order_targets(root, profile, info)
-            raw = controller.organizer.managedGame().dataDirectory()
-            game_data = raw.absolutePath() if callable(getattr(raw, "absolutePath", None)) else str(raw)
-            data_dirs = [Path(str(game_data)).resolve(strict=True)]
-            overwrite = Path(str(controller.organizer.overwritePath()))
-            if overwrite.is_dir():
-                data_dirs.append(overwrite.resolve(strict=True))
-        preview = QtWidgets.QMessageBox(parent)
-        preview.setWindowTitle("确认本地更新")
-        preview.setText("版本：%s\n目标：%s\nMOD：%d 个，文件：%d 个，解压大小：%.2f MiB" %
-                        (info["version"], root, len(changes), info["count"], info["size"] / 1024**2))
-        if profile is not None:
-            preview.setInformativeText(
-                "更新同时部署 MOD 与四个排序文件，按作者排序设置启用状态。\n"
-                "请确认游戏及其他安装器已关闭，正常退出所有 MO2 实例。\n"
-                "完成后请重新打开同一实例及当前 Profile：" + str(profile))
-        else:
-            preview.setInformativeText("现有 MOD 仅覆盖包内文件并保留完整旧版备份；新增 MOD 不自动启用。\n"
-                                      "请确认来源可信，游戏及其他安装器均已关闭。不会修改游戏根目录、存档或排序。")
-        preview.setDetailedText("\n".join(("更新  " if exists else "新增  ") + name
-                                           for name, exists in changes.items()))
-        preview.setStandardButtons(_standard("Ok") | _standard("Cancel"))
-        preview.setDefaultButton(_standard("Cancel"))
-        if _exec(preview) != _standard("Ok"):
-            return
+        states = core.preview_targets(root, info)
+        for name, state in list(states.items()):
+            if type(state) is bool:
+                try:
+                    _check_mo2(controller.organizer, root, {name: state})
+                except Exception as exc:
+                    states[name] = str(exc)
+        preview = SelectionDialog(parent, root, info, states)
+        while True:
+            if _exec(preview) != _dialog_code("Accepted"):
+                return
+            selected = preview.selected()
+            apply_order = preview.apply_order.isChecked() and preview.apply_order.isEnabled()
+            plan = core.select_package(info, selected, apply_order)
+            changes = core.targets(root, plan)
+            if changes != {name: states[name] for name in selected}:
+                raise core.UpdateError("MOD 状态在选择后发生变化，请重新打开安装器")
+            _check_mo2(controller.organizer, root, changes)
+            profile, data_dirs = None, []
+            if apply_order:
+                try:
+                    profile = core.profile_directory(str(controller.organizer.profilePath()), root)
+                    core.check_order_targets(root, profile, plan)
+                    raw = controller.organizer.managedGame().dataDirectory()
+                    game_data = raw.absolutePath() if callable(getattr(raw, "absolutePath", None)) else str(raw)
+                    data_dirs = [Path(str(game_data)).resolve(strict=True)]
+                    overwrite = Path(str(controller.organizer.overwritePath()))
+                    if overwrite.is_dir():
+                        data_dirs.append(overwrite.resolve(strict=True))
+                except Exception as exc:
+                    QtWidgets.QMessageBox.warning(
+                        parent, "作者排序不兼容",
+                        str(exc) + "\n\n可取消勾选作者排序，仅安装选中的 MOD；本次尚未写入文件。")
+                    preview.apply_order.setChecked(False)
+                    continue
+            break
+        info = plan
         if profile is not None:
             job = local_update_launcher.launch(controller.organizer, archive, root, profile,
                                                info, changes, data_dirs)

@@ -211,6 +211,49 @@ def inspect_package(archive):
         return _read_manifest(z)
 
 
+def select_package(info, selected_mods=None, apply_order=None):
+    """Build an explicit installation plan without changing the archive digest."""
+    all_mods = info["groups"]
+    if selected_mods is None:
+        selected = list(all_mods)
+    else:
+        if (not isinstance(selected_mods, (list, tuple))
+                or any(not isinstance(name, str) for name in selected_mods)
+                or len(set(selected_mods)) != len(selected_mods)
+                or not set(selected_mods) <= set(all_mods)):
+            raise UpdateError("选中的 MOD 不在更新包内或存在重复")
+        selected = list(selected_mods)
+    if apply_order is None:
+        apply_order = bool(info["order"])
+    if type(apply_order) is not bool or (apply_order and not info["order"]):
+        raise UpdateError("当前更新包不包含可应用的排序")
+    if not selected and not apply_order:
+        raise UpdateError("请选择至少一个 MOD 或应用作者排序")
+    selected_set = set(selected)
+    groups = {name: files for name, files in all_mods.items() if name in selected_set}
+    ordering = info["order"] if apply_order else {}
+    return dict(info, groups=groups, order=ordering,
+                count=sum(len(files) for files in groups.values()),
+                size=sum(item[1] for files in groups.values() for item in files)
+                     + sum(len(blob) for blob in ordering.values()))
+
+
+def preview_targets(root, info):
+    """Report invalid targets separately so one conflict never blocks selection."""
+    root = mods_directory(root)
+    result, cache = {}, {}
+    for mod in info["groups"]:
+        try:
+            target = _child(root, mod, cache)
+            exists = _exists(target)
+            if exists:
+                _regular(target, directory=True)
+            result[mod] = exists
+        except (UpdateError, OSError) as exc:
+            result[mod] = str(exc)
+    return result
+
+
 def targets(root, info):
     root = mods_directory(root)
     result, cache = {}, {}
@@ -313,7 +356,7 @@ def _effective_plugins(root, staged, ordering, groups, data_dirs):
 
 
 def install_package(archive, root, expected_digest, expected_targets, progress=None,
-                    profile=None, data_dirs=(), guard=None):
+                    profile=None, data_dirs=(), guard=None, selected_mods=None, apply_order=None):
     """Prepare every MOD before swapping any live directory; rollback on failure."""
     progress = progress or (lambda message: None)
     guard = guard or (lambda: None)
@@ -337,7 +380,7 @@ def install_package(archive, root, expected_digest, expected_targets, progress=N
     original_order, written_order = {}, []
     try:
         with zipfile.ZipFile(str(archive), "r") as z:
-            info = _read_manifest(z)
+            info = select_package(_read_manifest(z), selected_mods, apply_order)
             if info["digest"] != expected_digest or targets(root, info) != expected_targets:
                 raise UpdateError("更新包或目标目录在预览后发生变化，请重新选择")
             if bool(info["order"]) != (profile is not None):
@@ -358,6 +401,7 @@ def install_package(archive, root, expected_digest, expected_targets, progress=N
             backups.mkdir()
             journal = {"version": info["version"], "mods_root": str(root),
                        "targets": expected_targets, "status": "preparing",
+                       "apply_order": bool(info["order"]),
                        "moved_old": [], "moved_new": []}
             if profile is not None:
                 journal["profile"] = str(profile)
@@ -420,7 +464,8 @@ def install_package(archive, root, expected_digest, expected_targets, progress=N
             _journal(tx, journal)
             result = {"version": info["version"], "mods": list(info["groups"]),
                       "backup": str(backups), "journal": str(tx / "journal.json"),
-                      "profile_backup": str(tx / "profile-backup") if profile is not None else None}
+                      "profile_backup": str(tx / "profile-backup") if profile is not None else None,
+                      "order_applied": bool(info["order"])}
             return result
     except BaseException as exc:
         errors = []

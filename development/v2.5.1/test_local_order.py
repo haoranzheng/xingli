@@ -155,6 +155,68 @@ class CombinedTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(finished, [True])
 
+    def test_partial_update_ignores_author_order_and_keeps_custom_mods(self):
+        job = self.package()
+        custom = self.root / "Custom"
+        custom.mkdir()
+        (custom / "custom.txt").write_bytes(b"keep")
+        (self.profile / "modlist.txt").write_bytes(b"+Custom\r\n" + self.old["modlist.txt"])
+        original = core.read_order_files(self.profile)
+        result = core.install_package(job["archive"], job["mods"], job["digest"],
+                                      {"A": True}, selected_mods=["A"], apply_order=False)
+        self.assertEqual(result["mods"], ["A"])
+        self.assertFalse(result["order_applied"])
+        self.assertEqual((self.root / "A" / "file.txt").read_bytes(), b"new")
+        self.assertFalse((self.root / "B").exists())
+        self.assertEqual((custom / "custom.txt").read_bytes(), b"keep")
+        self.assertEqual(core.read_order_files(self.profile), original)
+        self.assertIsNone(result["profile_backup"])
+
+    def test_only_new_mod_keeps_old_mod_and_order_untouched(self):
+        job = self.package()
+        result = core.install_package(job["archive"], job["mods"], job["digest"],
+                                      {"B": False}, selected_mods=["B"], apply_order=False)
+        self.assertEqual(result["mods"], ["B"])
+        self.assertEqual((self.root / "A" / "file.txt").read_bytes(), b"old")
+        self.assertTrue((self.root / "B" / "B.esp").is_file())
+        self.assertEqual(core.read_order_files(self.profile), self.old)
+
+    def test_partial_author_order_can_use_existing_unselected_mod(self):
+        job = self.package()
+        job.update(selected_mods=["B"], targets={"B": False}, apply_order=True)
+        result = perform(job, guard=lambda: None)
+        self.assertEqual(result["mods"], ["B"])
+        self.assertTrue(result["order_applied"])
+        self.assertEqual((self.root / "A" / "file.txt").read_bytes(), b"old")
+        self.assertEqual(core.read_order_files(self.profile), self.new)
+
+    def test_partial_author_order_rejects_skipped_missing_new_mod(self):
+        job = self.package()
+        job.update(selected_mods=["A"], targets={"A": True}, apply_order=True)
+        with self.assertRaisesRegex(ValueError, "缺失或名称不一致的 MOD"):
+            perform(job, guard=lambda: None)
+        self.verify_originals()
+
+    def test_empty_unknown_or_duplicate_selection_refused(self):
+        job = self.package()
+        for selection in ([], ["missing"], ["A", "A"], "A"):
+            with self.subTest(selection=selection), self.assertRaises(core.UpdateError):
+                core.install_package(job["archive"], job["mods"], job["digest"],
+                                     {}, selected_mods=selection, apply_order=False)
+        self.verify_originals()
+
+    def test_preview_allows_skipping_unavailable_target(self):
+        job = self.package()
+        (self.root / "B").write_bytes(b"not a mod directory")
+        info = core.inspect_package(self.archive)
+        states = core.preview_targets(self.root, info)
+        self.assertIs(states["A"], True)
+        self.assertIsInstance(states["B"], str)
+        result = core.install_package(job["archive"], job["mods"], job["digest"],
+                                      {"A": True}, selected_mods=["A"], apply_order=False)
+        self.assertEqual(result["mods"], ["A"])
+        self.assertEqual((self.root / "B").read_bytes(), b"not a mod directory")
+
     def test_sorted_package_rejected_in_live_mode(self):
         job = self.package()
         with self.assertRaises(core.UpdateError):

@@ -51,7 +51,7 @@ def main():
         raise RuntimeError("Missing built Windows offline installer")
     files[PREFIX + helper.name] = helper.read_bytes()
     files[PREFIX + "CHANGELOG_v2.5.1.md"] = (
-        "# v2.5.1 测试版\n\n新增本地更新包与退出 MO2 后的 MOD + 原生四文件排序事务。\n"
+        "# v2.5.1 测试版\n\n新增本地更新包、按 MOD 勾选安装、可选作者排序与退出 MO2 后的联合事务。\n"
     ).encode("utf-8")
     for name, content in files.items():
         if name.endswith(".py"):
