@@ -16,6 +16,14 @@ def launch(organizer, archive, root, profile, info, changes, data_dirs):
     if not base.is_absolute():
         raise RuntimeError("无效的插件数据目录")
     base.mkdir(parents=True, exist_ok=True)
+    for previous in base.glob("xingli-offline-*"):
+        try:
+            pending = json.loads((previous / "job.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (pending.get("pid") == os.getpid() and not (previous / "result.json").exists()
+                and not (previous / "cancel").exists()):
+            raise RuntimeError("已有等待退出 MO2 的更新任务：" + str(previous))
     folder = Path(tempfile.mkdtemp(prefix="xingli-offline-", dir=str(base)))
     job = {"pid": os.getpid(), "archive": str(Path(archive).resolve(strict=True)),
            "mods": str(root), "profile": str(profile), "digest": info["digest"],

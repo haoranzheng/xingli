@@ -7,7 +7,11 @@ from unittest.mock import patch
 import zipfile
 import local_update_core as core
 import local_update_order as order
-from offline_update import perform
+from offline_update import perform, wait_for_mo2, no_mo2
+import shutil
+import subprocess
+import threading
+import time
 
 
 class CombinedTests(unittest.TestCase):
@@ -65,13 +69,31 @@ class CombinedTests(unittest.TestCase):
         job = self.package()
         real = order.atomic_write
         def fail_once(path, blob):
-            if path == self.profile / "plugins.txt" and blob == self.new["plugins.txt"]:
+            if path.name == "plugins.txt" and path.parent.samefile(self.profile) and blob == self.new["plugins.txt"]:
                 raise OSError("simulated profile write failure")
             return real(path, blob)
         with patch.object(core.order, "atomic_write", side_effect=fail_once):
             with self.assertRaises(OSError):
                 perform(job, guard=lambda: None)
         self.verify_originals()
+
+    def test_missing_locked_file_rolls_back_if_late_verification_fails(self):
+        job = self.package()
+        (self.profile / "lockedorder.txt").unlink()
+        real = core.read_order_files
+        def fail_after_write(profile, allow_missing_lock=False):
+            data = real(profile, allow_missing_lock)
+            if not allow_missing_lock and profile.samefile(self.profile):
+                raise OSError("simulated verification failure after all four writes")
+            return data
+        with patch.object(core, "read_order_files", side_effect=fail_after_write):
+            with self.assertRaises(OSError):
+                perform(job, guard=lambda: None)
+        self.assertFalse((self.profile / "lockedorder.txt").exists())
+        self.assertFalse((self.root / "B").exists())
+        self.assertEqual((self.root / "A" / "file.txt").read_bytes(), b"old")
+        for name in ("modlist.txt", "plugins.txt", "loadorder.txt"):
+            self.assertEqual((self.profile / name).read_bytes(), self.old[name])
 
     def test_missing_plugin_fails_before_commit(self):
         (self.source / "B" / "B.esp").rename(self.source / "B" / "missing.esp")
@@ -95,6 +117,43 @@ class CombinedTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "MO2 running"):
             perform(job, guard=denied)
         self.verify_originals()
+
+    @unittest.skipUnless(os.name == "nt", "Windows process-handle test")
+    def test_wait_for_exact_mo2_named_process_before_install(self):
+        # Use an inert system executable with the MO2 image name, not a real game.
+        folder = self.profile.parent / "process-fixture"
+        folder.mkdir()
+        binary = folder / "ModOrganizer.exe"
+        shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32" / "ping.exe", binary)
+        proc = subprocess.Popen([str(binary), "-n", "20", "127.0.0.1"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                creationflags=0x08000000)
+        finished, errors = [], []
+        def wait():
+            try:
+                wait_for_mo2(proc.pid, folder)
+                finished.append(True)
+            except Exception as exc:
+                errors.append(exc)
+        thread = threading.Thread(target=wait, daemon=True)
+        try:
+            thread.start()
+            deadline = time.monotonic() + 10
+            while not (folder / "ready").is_file() and not errors and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue((folder / "ready").is_file(), repr(errors))
+            self.assertFalse(finished)
+            with self.assertRaisesRegex(RuntimeError, "MO2 正在运行"):
+                no_mo2()
+            self.verify_originals()
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=10)
+            thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(finished, [True])
 
     def test_sorted_package_rejected_in_live_mode(self):
         job = self.package()

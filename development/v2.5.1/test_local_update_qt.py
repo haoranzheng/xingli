@@ -107,6 +107,42 @@ class QtInstallTests(unittest.TestCase):
         self.assertFalse((self.mods / "New").exists())
         self.refresh.assert_not_called()
 
+    def test_combined_package_requests_offline_install_only(self):
+        home = self.mods.parent
+        author, profile, game_data = home / "author", home / "current", home / "Data"
+        for folder in (author, profile, game_data):
+            folder.mkdir()
+        (game_data / "Skyrim.esm").write_bytes(b"base")
+        (self.mods / "Old" / "Old.esp").write_bytes(b"plugin")
+        (home / "payload" / "New" / "New.esp").write_bytes(b"plugin")
+        old = {"modlist.txt": b"+Old\r\n", "plugins.txt": b"*Old.esp\r\n",
+               "loadorder.txt": b"Skyrim.esm\r\nOld.esp\r\n", "lockedorder.txt": b""}
+        new = {"modlist.txt": b"+New\r\n+Old\r\n", "plugins.txt": b"*Old.esp\r\n*New.esp\r\n",
+               "loadorder.txt": b"Skyrim.esm\r\nOld.esp\r\nNew.esp\r\n", "lockedorder.txt": b""}
+        for name, blob in old.items():
+            (profile / name).write_bytes(blob)
+        for name, blob in new.items():
+            (author / name).write_bytes(blob)
+        archive = self.core.build_package(home / "payload", home / "sorted.zip", "test-2", profile=author)
+        self.organizer.profilePath = lambda: str(profile)
+        self.organizer.managedGame = lambda: types.SimpleNamespace(dataDirectory=lambda: str(game_data))
+        self.organizer.overwritePath = lambda: str(home / "overwrite")
+        with mock.patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(archive), "")), \
+                mock.patch.object(self.ui, "_exec", return_value=self.ui._standard("Ok")), \
+                mock.patch.object(self.ui.local_update_launcher, "launch", return_value=home / "job") as launch, \
+                mock.patch.object(QtWidgets.QMessageBox, "information"), \
+                mock.patch.object(QtWidgets.QMessageBox, "critical") as critical:
+            self.ui.show_installer(self.controller)
+        critical.assert_not_called()
+        launch.assert_called_once()
+        args = launch.call_args.args
+        self.assertEqual(args[2], self.mods.resolve())
+        self.assertEqual(args[3], profile.resolve())
+        self.assertEqual(args[4]["order"], new)
+        self.assertFalse((self.mods / "New").exists())
+        self.assertEqual((profile / "modlist.txt").read_bytes(), old["modlist.txt"])
+        self.refresh.assert_not_called()
+
     def test_special_mod_rejected(self):
         special = types.SimpleNamespace(isSeparator=lambda: True, absolutePath=lambda: str(self.mods / "Old"))
         organizer = types.SimpleNamespace(modList=lambda: types.SimpleNamespace(getMod=lambda name: special))
