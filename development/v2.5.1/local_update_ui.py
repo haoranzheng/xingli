@@ -71,7 +71,17 @@ class SelectionDialog(QtWidgets.QDialog):
             valid = type(state) is bool
             size = sum(entry[1] for entry in files) / 1024**2
             status = ("更新" if state else "新增") if valid else "不可安装"
-            item = QtWidgets.QListWidgetItem("%s  %s  |  %.2f MiB" % (status, name, size))
+            description = "%s  %s  |  %.2f MiB" % (status, name, size)
+            details = info.get("version_labels", {}).get(name)
+            if details:
+                mode = {"merge": "增量覆盖", "replace": "完整替换", "delta": "差异同步"}[details["mode"]]
+                description += "  |  %s → %s  |  %s" % (details["current"], details["target"], mode)
+                if details["remove"]:
+                    description += "  |  删除 %d 项" % details["remove"]
+            item = QtWidgets.QListWidgetItem(description)
+            if details:
+                item.setToolTip("源版本和完整文件指纹将在退出 MO2 后验证。\n依赖：" +
+                                ("、".join(k + "@" + v for k, v in details["requires"].items()) or "无"))
             item.setFlags(item.flags() | _qt_enum("ItemFlag", "ItemIsUserCheckable"))
             item.setCheckState(_qt_enum("CheckState", "Checked" if valid else "Unchecked"))
             if not valid:
@@ -86,7 +96,9 @@ class SelectionDialog(QtWidgets.QDialog):
         self.warning = QtWidgets.QLabel(
             "不更新排序：保留当前 Profile，不自动启用新增 MOD。"
             "勾选排序时，缺失 MOD/插件或额外自定义 MOD 会阻止应用，"
-            "并可返回取消排序选项。新增 MOD 的启用状态以作者排序为准。")
+            "并可返回取消排序选项。新增 MOD 的启用状态以作者排序为准。"
+            "带版本清单的更新必须退出 MO2，校验旧版文件及依赖；完整替换会移除旧目录中"
+            "未包含在新版中的文件，并保留旧目录备份。")
         self.warning.setWordWrap(True)
         layout.addWidget(self.warning)
         self.summary = QtWidgets.QLabel()
@@ -236,6 +248,7 @@ def show_installer(controller):
                     _check_mo2(controller.organizer, root, {name: state})
                 except Exception as exc:
                     states[name] = str(exc)
+        info["version_labels"] = core.versions.preview(core, root, info, states)
         preview = SelectionDialog(parent, root, info, states)
         while True:
             if _exec(preview) != _dialog_code("Accepted"):
@@ -266,7 +279,7 @@ def show_installer(controller):
                     continue
             break
         info = plan
-        if profile is not None:
+        if profile is not None or info["schema"] == 3:
             job = local_update_launcher.launch(controller.organizer, archive, root, profile,
                                                info, changes, data_dirs)
             QtWidgets.QMessageBox.information(

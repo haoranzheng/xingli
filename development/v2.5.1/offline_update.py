@@ -67,7 +67,8 @@ def perform(job, guard=no_mo2):
     return core.install_package(job["archive"], job["mods"], job["digest"], job["targets"],
                                 progress=lambda msg: print(msg, flush=True),
                                 profile=job["profile"], data_dirs=job["data_dirs"], guard=guard,
-                                selected_mods=job.get("selected_mods"), apply_order=job.get("apply_order"))
+                                selected_mods=job.get("selected_mods"), apply_order=job.get("apply_order"),
+                                offline=True)
 
 
 def main():
@@ -84,7 +85,8 @@ def main():
         wait_for_mo2(int(job["pid"]), path.parent)
         result = perform(job)
         result["success"] = True
-        message = "MOD 和排序已部署完成。请重新打开原 MO2 实例及 Profile。\n备份：" + result["backup"]
+        message = ("MOD 和排序已部署完成。" if result["order_applied"] else "所选 MOD 已部署完成，未应用作者排序。")
+        message += "\n请重新打开原 MO2 实例及 Profile。\n备份：" + result["backup"]
         if result.get("warning"):
             message += "\n" + result["warning"]
         code = 0

@@ -26,9 +26,9 @@ def launch(organizer, archive, root, profile, info, changes, data_dirs):
             raise RuntimeError("已有等待退出 MO2 的更新任务：" + str(previous))
     folder = Path(tempfile.mkdtemp(prefix="xingli-offline-", dir=str(base)))
     job = {"pid": os.getpid(), "archive": str(Path(archive).resolve(strict=True)),
-           "mods": str(root), "profile": str(profile), "digest": info["digest"],
+           "mods": str(root), "profile": str(profile) if profile is not None else None, "digest": info["digest"],
            "targets": changes, "data_dirs": [str(p) for p in data_dirs],
-           "selected_mods": list(changes), "apply_order": True}
+           "selected_mods": list(changes), "apply_order": bool(info["order"])}
     path = folder / "job.json"
     path.write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
     proc = subprocess.Popen([str(helper), "--job", str(path)], cwd=str(folder),

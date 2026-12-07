@@ -171,6 +171,48 @@ class QtInstallTests(unittest.TestCase):
         self.assertFalse((self.mods / "New").exists())
         self.refresh.assert_called_once_with(True)
 
+    def test_versioned_package_default_no_order_requests_offline(self):
+        home = self.mods.parent
+        source = home / "payload"
+        old = home / "baseline"
+        (old / "Old").mkdir(parents=True)
+        (old / "Old" / "file.txt").write_bytes(b"old")
+        # Build the schema 3 manifest via the packaged core and fingerprints.
+        # Only the existing MOD is selected; this package has no author order.
+        versions = self.core.versions
+        base_hash = versions.fingerprint(versions.inventory(self.core, old / "Old"))
+        target_hash = versions.fingerprint(versions.inventory(self.core, source / "Old"))
+        import hashlib
+        import json
+        archive = home / "versioned.zip"
+        blob = (source / "Old" / "file.txt").read_bytes()
+        data = {"schema": 3, "product": self.core.PRODUCT, "version": "test-3", "order": None,
+                "files": [{"mod": "Old", "path": "file.txt", "size": len(blob),
+                           "sha256": hashlib.sha256(blob).hexdigest()}],
+                "updates": {"Old": {"id": "old-mod", "version": "2", "mode": "replace",
+                                    "base": {"version": "1", "sha256": base_hash},
+                                    "target_sha256": target_hash, "remove": {}, "requires": {}}}}
+        with zipfile.ZipFile(archive, "w") as z:
+            z.writestr("mods/Old/file.txt", blob)
+            z.writestr(self.core.MANIFEST, json.dumps(data))
+        def choose(dialog):
+            self.assertIsInstance(dialog, self.ui.SelectionDialog)
+            self.assertFalse(dialog.apply_order.isEnabled())
+            self.assertIn("未登记 → 2", dialog.items["Old"].text())
+            self.assertIn("完整替换", dialog.items["Old"].text())
+            return self.ui._dialog_code("Accepted")
+        with mock.patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(archive), "")), \
+                mock.patch.object(self.ui, "_exec", side_effect=choose), \
+                mock.patch.object(self.ui.local_update_launcher, "launch", return_value=home / "job") as launch, \
+                mock.patch.object(QtWidgets.QMessageBox, "information"), \
+                mock.patch.object(QtWidgets.QMessageBox, "critical") as critical:
+            self.ui.show_installer(self.controller)
+        critical.assert_not_called()
+        launch.assert_called_once()
+        self.assertIsNone(launch.call_args.args[3])
+        self.assertEqual((self.mods / "Old" / "file.txt").read_bytes(), b"old")
+        self.refresh.assert_not_called()
+
     def test_special_mod_rejected(self):
         special = types.SimpleNamespace(isSeparator=lambda: True, absolutePath=lambda: str(self.mods / "Old"))
         organizer = types.SimpleNamespace(modList=lambda: types.SimpleNamespace(getMod=lambda name: special))

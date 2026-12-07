@@ -7,12 +7,15 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import sys
 import tempfile
 import zipfile
 try:
     from . import local_update_order as order
+    from . import local_update_versions as versions
 except ImportError:
     import local_update_order as order
+    import local_update_versions as versions
 
 PRODUCT = "xingli_local_mod_update"
 MANIFEST = "xingli-update.json"
@@ -152,14 +155,15 @@ def _read_manifest(z):
     except (UnicodeError, ValueError) as exc:
         raise UpdateError("更新清单无法解析") from exc
     if (not isinstance(data, dict) or type(data.get("schema")) is not int
-            or data["schema"] not in (1, 2)
+            or data["schema"] not in (1, 2, 3)
             or set(data) != ({"schema", "product", "version", "files"} |
-                             ({"order"} if data["schema"] == 2 else set()))
+                             ({"order"} if data["schema"] == 2 else set()) |
+                             ({"updates", "order"} if data["schema"] == 3 else set()))
             or data["product"] != PRODUCT
             or not isinstance(data["version"], str) or not VERSION.fullmatch(data["version"])):
         raise UpdateError("不是受支持的星黎本地 MOD 更新包")
     files = data["files"]
-    if not isinstance(files, list) or not (0 if data["schema"] == 2 else 1) <= len(files) <= MAX_FILES:
+    if not isinstance(files, list) or not (0 if data["schema"] in (2, 3) else 1) <= len(files) <= MAX_FILES:
         raise UpdateError("更新文件数量无效")
     index, grouped, expected = {}, {}, {MANIFEST}
     total = 0
@@ -180,8 +184,12 @@ def _read_manifest(z):
         if total > MAX_BYTES:
             raise UpdateError("更新解压总大小超限")
         grouped.setdefault(mod, []).append((parts, size, digest, member))
+    updates = {}
+    if data["schema"] == 3:
+        updates = versions.validate_policy(sys.modules[__name__], data["updates"], grouped)
+        grouped = {name: grouped.get(name, []) for name in updates}
     ordering = {}
-    if data["schema"] == 2:
+    if data["schema"] == 2 or (data["schema"] == 3 and data["order"] is not None):
         descriptors = data["order"]
         if not isinstance(descriptors, dict) or set(descriptors) != set(order.NAMES):
             raise UpdateError("排序清单必须包含四个原生文件")
@@ -203,7 +211,8 @@ def _read_manifest(z):
     if total > MAX_BYTES or set(entries) != expected:
         raise UpdateError("ZIP 超限或含未声明文件")
     return {"version": data["version"], "groups": grouped, "size": total,
-            "count": len(files), "digest": hashlib.sha256(raw).hexdigest(), "order": ordering}
+            "count": len(files), "digest": hashlib.sha256(raw).hexdigest(), "order": ordering,
+            "schema": data["schema"], "updates": updates}
 
 
 def inspect_package(archive):
@@ -233,6 +242,8 @@ def select_package(info, selected_mods=None, apply_order=None):
     groups = {name: files for name, files in all_mods.items() if name in selected_set}
     ordering = info["order"] if apply_order else {}
     return dict(info, groups=groups, order=ordering,
+                updates={name: info.get("updates", {})[name] for name in groups
+                         if name in info.get("updates", {})},
                 count=sum(len(files) for files in groups.values()),
                 size=sum(item[1] for files in groups.values() for item in files)
                      + sum(len(blob) for blob in ordering.values()))
@@ -356,14 +367,15 @@ def _effective_plugins(root, staged, ordering, groups, data_dirs):
 
 
 def install_package(archive, root, expected_digest, expected_targets, progress=None,
-                    profile=None, data_dirs=(), guard=None, selected_mods=None, apply_order=None):
+                    profile=None, data_dirs=(), guard=None, selected_mods=None, apply_order=None,
+                    offline=False):
     """Prepare every MOD before swapping any live directory; rollback on failure."""
     progress = progress or (lambda message: None)
     guard = guard or (lambda: None)
     guard()
     root = mods_directory(root)
     profile = profile_directory(profile, root) if profile is not None else None
-    state = root.parent / (".xingli-local-updates-" + root.name)
+    state = versions.state_directory(root)
     state.mkdir(exist_ok=True)
     _regular(state, directory=True)
     lock = state / "install.lock"
@@ -378,13 +390,20 @@ def install_package(archive, root, expected_digest, expected_targets, progress=N
     journal = {}
     result = None
     original_order, written_order = {}, []
+    ledger_before, ledger_written = None, False
     try:
         with zipfile.ZipFile(str(archive), "r") as z:
             info = select_package(_read_manifest(z), selected_mods, apply_order)
             if info["digest"] != expected_digest or targets(root, info) != expected_targets:
                 raise UpdateError("更新包或目标目录在预览后发生变化，请重新选择")
+            if info["schema"] == 3 and not offline:
+                raise UpdateError("带版本清单的更新必须在 MO2 退出后部署")
             if bool(info["order"]) != (profile is not None):
                 raise UpdateError("带排序的更新必须在 MO2 退出后部署")
+            api = sys.modules[__name__]
+            ledger_before, records = versions.read_ledger(api, state)
+            projected, base_fingerprints = versions.prepare(api, root, info, expected_targets, records)
+            ledger_after = versions.ledger_bytes(projected) if info["updates"] else None
             if profile is not None:
                 if not data_dirs:
                     raise UpdateError("缺少游戏 Data 目录，无法验证插件排序")
@@ -403,6 +422,13 @@ def install_package(archive, root, expected_digest, expected_targets, progress=N
                        "targets": expected_targets, "status": "preparing",
                        "apply_order": bool(info["order"]),
                        "moved_old": [], "moved_new": []}
+            if ledger_after is not None:
+                journal["ledger_before_present"] = ledger_before is not None
+                journal["ledger_after_sha256"] = hashlib.sha256(ledger_after).hexdigest()
+                journal["mod_updates"] = info["updates"]
+                if ledger_before is not None:
+                    order.atomic_write(tx / "versions-before.json", ledger_before)
+                order.atomic_write(tx / "versions-after.json", ledger_after)
             if profile is not None:
                 journal["profile"] = str(profile)
                 journal["original_order_missing"] = [name for name, blob in original_order.items() if blob is None]
@@ -416,14 +442,18 @@ def install_package(archive, root, expected_digest, expected_targets, progress=N
             for mod, files in info["groups"].items():
                 progress("准备并校验：" + mod)
                 staged = stages / mod
-                if expected_targets[mod]:
-                    shutil.copytree(str(root / mod), str(staged))
+                if mod in info["updates"]:
+                    versions.stage_mod(api, z, root, staged, mod, files,
+                                       info["updates"][mod], expected_targets[mod])
                 else:
-                    staged.mkdir()
-                cache = {}
-                for parts, size, digest, member in files:
-                    with z.open(member, "r") as source:
-                        _overlay(staged, parts, source, size, digest, cache)
+                    if expected_targets[mod]:
+                        shutil.copytree(str(root / mod), str(staged))
+                    else:
+                        staged.mkdir()
+                    cache = {}
+                    for parts, size, digest, member in files:
+                        with z.open(member, "r") as source:
+                            _overlay(staged, parts, source, size, digest, cache)
             if targets(root, info) != expected_targets:
                 raise UpdateError("准备期间目标目录发生变化，取消安装")
             if profile is not None:
@@ -432,6 +462,9 @@ def install_package(archive, root, expected_digest, expected_targets, progress=N
                 known = _effective_plugins(root, stages, info["order"], info["groups"], data_dirs)
                 dirs = [p.name for p in root.iterdir() if p.is_dir()]
                 order.validate_targets(info["order"], original_order, dirs, info["groups"], known)
+            if versions.read_ledger(api, state)[0] != ledger_before:
+                raise UpdateError("准备期间版本数据库已变化，取消安装")
+            versions.recheck(api, root, base_fingerprints)
             guard()
             journal["status"] = "committing"
             _journal(tx, journal)
@@ -460,18 +493,25 @@ def install_package(archive, root, expected_digest, expected_targets, progress=N
                     _journal(tx, journal)
                 if read_order_files(profile) != info["order"]:
                     raise UpdateError("排序文件写入后校验失败")
+            if ledger_after is not None:
+                guard()
+                order.atomic_write(state / versions.LEDGER, ledger_after)
+                ledger_written = True
+                journal["ledger_written"] = True
+                _journal(tx, journal)
             journal["status"] = "completed"
             _journal(tx, journal)
             result = {"version": info["version"], "mods": list(info["groups"]),
                       "backup": str(backups), "journal": str(tx / "journal.json"),
                       "profile_backup": str(tx / "profile-backup") if profile is not None else None,
-                      "order_applied": bool(info["order"])}
+                      "order_applied": bool(info["order"]),
+                      "versioned": bool(info["updates"])}
             return result
     except BaseException as exc:
         errors = []
         if tx is not None:
             # Never perform recovery into a running MO2 instance.
-            if profile is not None and (written_order or moved_new or moved_old):
+            if (profile is not None or offline) and (written_order or moved_new or moved_old or ledger_written):
                 try:
                     guard()
                 except Exception as err:
@@ -481,6 +521,14 @@ def install_package(archive, root, expected_digest, expected_targets, progress=N
                     journal["rollback_errors"] = [str(err)]
                     _journal(tx, journal)
                     raise UpdateError("MO2 已重新启动，停止写入；退出后检查事务备份：" + str(tx)) from exc
+            if ledger_written:
+                try:
+                    if ledger_before is None:
+                        (state / versions.LEDGER).unlink()
+                    else:
+                        order.atomic_write(state / versions.LEDGER, ledger_before)
+                except Exception as err:
+                    errors.append(str(err))
             for name in reversed(written_order):
                 try:
                     if original_order[name] is None:
