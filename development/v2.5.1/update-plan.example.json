@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "mods": [
+    {
+      "id": "xingli-shader",
+      "name": "Community Shaders",
+      "version": "12.07",
+      "base_version": "12.01",
+      "mode": "replace",
+      "requires": {}
+    },
+    {
+      "id": "xingli-shader-addon",
+      "name": "Xingli Shader Addon",
+      "version": "1.1",
+      "base_version": "1.0",
+      "mode": "delta",
+      "requires": {
+        "xingli-shader": "12.07"
+      }
+    },
+    {
+      "id": "xingli-new-fix",
+      "name": "Xingli New Fix",
+      "version": "1.0",
+      "base_version": null,
+      "mode": "replace",
+      "requires": {}
+    }
+  ]
+}
