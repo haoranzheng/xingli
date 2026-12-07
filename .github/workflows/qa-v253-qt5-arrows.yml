@@ -1,0 +1,37 @@
+name: Qt5 separator indicator compatibility QA
+on:
+  push:
+    branches: [feature/qt5-separator-fix-v253]
+    paths:
+      - 'development/v2.5.3/**'
+      - '.github/workflows/qa-v253-qt5-arrows.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.8'
+          architecture: x64
+      - name: Install Qt5 for Python 3.8
+        run: python -m pip install "PyQt5==5.15.11"
+      - name: Test real Qt5 paint, nesting, selection and DPI
+        shell: pwsh
+        run: |
+          python -u development/v2.5.3/test_branch_indicator_qt5.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload first-party renderer
+        uses: actions/upload-artifact@v4
+        with:
+          name: xingli-qt5-arrow-fix-v253
+          path: |
+            development/v2.5.3/branch_indicator_qt5.py
+            development/v2.5.3/test_branch_indicator_qt5.py
+          if-no-files-found: error
