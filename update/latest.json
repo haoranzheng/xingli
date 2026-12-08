@@ -2,22 +2,22 @@
   "schema": 2,
   "product": "xingli_Little_assistant",
   "channel": "stable",
-  "version": "2.5.4",
-  "title": "星黎 MO2 小助手 2.5.4：模组更新包与增强设置",
-  "published_at": "2026-12-07T13:34:00+00:00",
-  "changelog": "新增网盘 ZIP 选择性安装、版本化增量/完整替换/差异更新、依赖检查、可选排序和失败回滚；集成经授权的 MO2 Improved 1.1.5.0 PyQt5 兼容版及简体中文。修复分隔符箭头；增强设置仅从小助手工具入口打开，默认启用推荐分隔符、右键菜单和悬浮信息功能；统一白色卡片及蓝色界面风格。保留现有用户配置，不自动修改模组排序。",
+  "version": "2.5.6",
+  "title": "星黎 MO2 小助手 2.5.6：智能诊断与配置编辑器",
+  "published_at": "2026-12-08T01:49:10+00:00",
+  "changelog": "新增离线日志与当前 Profile 规则诊断、可选 DeepSeek/OpenAI/自定义兼容 AI 接口（逐次确认发送、密钥仅会话）、社区解决方案查找；新增 INI 与配置编辑器，支持定位实际配置文件、参数搜索、差异预览、原始字节备份和 UTF-8 无 BOM 保存。默认离线，不自动修复或改写排序。保留 v2.5.4 既有功能；OBody 私有 QA 模块未纳入正式发布。",
   "package": {
-    "filename": "xingli_Little_assistant_v2.5.4_update.zip",
-    "size": 8986875,
-    "sha256": "825df60c8785930697a86321aaad80205a14979a4828e0608ff307c2f8ddfab8",
+    "filename": "xingli_Little_assistant_v2.5.6_update.zip",
+    "size": 9008520,
+    "sha256": "9ef08562da535e43c4d194a473db683c064769093ea8cd56abd113b0d506764f",
     "mirrors": [
       {
         "name": "Gitee 国内主源",
-        "url": "https://gitee.com/HR-world/xingli/raw/main/update/releases/xingli_Little_assistant_v2.5.4_update.zip"
+        "url": "https://gitee.com/HR-world/xingli/raw/main/update/releases/xingli_Little_assistant_v2.5.6_update.zip"
       },
       {
         "name": "GitHub 备用源",
-        "url": "https://raw.githubusercontent.com/haoranzheng/xingli/main/update/releases/xingli_Little_assistant_v2.5.4_update.zip"
+        "url": "https://raw.githubusercontent.com/haoranzheng/xingli/main/update/releases/xingli_Little_assistant_v2.5.6_update.zip"
       }
     ]
   }
