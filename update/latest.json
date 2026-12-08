@@ -2,22 +2,22 @@
   "schema": 2,
   "product": "xingli_Little_assistant",
   "channel": "stable",
-  "version": "2.5.6",
-  "title": "星黎 MO2 小助手 2.5.6：智能诊断与配置编辑器",
-  "published_at": "2026-12-08T01:49:10+00:00",
-  "changelog": "新增离线日志与当前 Profile 规则诊断、可选 DeepSeek/OpenAI/自定义兼容 AI 接口（逐次确认发送、密钥仅会话）、社区解决方案查找；新增 INI 与配置编辑器，支持定位实际配置文件、参数搜索、差异预览、原始字节备份和 UTF-8 无 BOM 保存。默认离线，不自动修复或改写排序。保留 v2.5.4 既有功能；OBody 私有 QA 模块未纳入正式发布。",
+  "version": "2.5.7",
+  "title": "星黎 MO2 小助手 2.5.7：主界面与 OBody 本地接入",
+  "published_at": "2026-12-08T02:10:20+00:00",
+  "changelog": "主界面按快速开始、更新与档案、模组与身形、诊断与配置分类；状态区精简，支持滚动及新手/高级模式，保留全部旧功能。新增 OBody 自动配置入口：首次选择用户自行下载的 OBody NG Auto Setup 1.2.0 原始 ZIP，校验后在当前实例本地接入并直接打开原版完整工具；不分发第三方源码，不增加独立工具菜单，不自动构建。中文增强版仍为本地专用。",
   "package": {
-    "filename": "xingli_Little_assistant_v2.5.6_update.zip",
-    "size": 9008520,
-    "sha256": "9ef08562da535e43c4d194a473db683c064769093ea8cd56abd113b0d506764f",
+    "filename": "xingli_Little_assistant_v2.5.7_update.zip",
+    "size": 9016565,
+    "sha256": "bf37a46d1b76fcdfe9dd0cc621a657905708f7c710b3e43dbd012e6242ad4e5b",
     "mirrors": [
       {
         "name": "Gitee 国内主源",
-        "url": "https://gitee.com/HR-world/xingli/raw/main/update/releases/xingli_Little_assistant_v2.5.6_update.zip"
+        "url": "https://gitee.com/HR-world/xingli/raw/main/update/releases/xingli_Little_assistant_v2.5.7_update.zip"
       },
       {
         "name": "GitHub 备用源",
-        "url": "https://raw.githubusercontent.com/haoranzheng/xingli/main/update/releases/xingli_Little_assistant_v2.5.6_update.zip"
+        "url": "https://raw.githubusercontent.com/haoranzheng/xingli/main/update/releases/xingli_Little_assistant_v2.5.7_update.zip"
       }
     ]
   }
